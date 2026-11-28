@@ -14,12 +14,15 @@
 // use std::path::PathBuf;
 
 extern crate rbpf;
+#[macro_use]
+mod common;
 
 use rbpf::assembler::assemble;
 use rbpf::ebpf;
+use rbpf::error::{AccessType, InterpreterError, JitError};
 #[cfg(feature = "std")]
 use rbpf::helpers;
-use rbpf::lib::Error;
+use rbpf::{Error, VerifierError};
 
 #[cfg(all(not(windows), not(feature = "std")))]
 mod exec_memory;
@@ -925,18 +928,17 @@ fn test_vm_ldind_outside_mem() {
 }
 
 #[test]
-#[should_panic(expected = "Error: No program set, call prog_set() to load one")]
 fn test_vm_exec_no_program() {
     let vm = rbpf::EbpfVmNoData::new(None).unwrap();
-    assert_eq!(vm.execute_program().unwrap(), 0xBEE);
+    assert_err!(vm.execute_program(), Error::NoProgram);
 }
 
-fn verifier_success(_prog: &[u8]) -> Result<(), Error> {
+fn verifier_success(_prog: &[u8]) -> Result<(), VerifierError> {
     Ok(())
 }
 
-fn verifier_fail(_prog: &[u8]) -> Result<(), Error> {
-    Err(Error::other("Gaggablaghblagh!"))
+fn verifier_fail(_prog: &[u8]) -> Result<(), VerifierError> {
+    Err(VerifierError::custom("Gaggablaghblagh!"))
 }
 
 #[test]
@@ -986,7 +988,7 @@ fn test_vm_fixed_mbuff_failed_set_program() {
         let rejected = if custom_verifier {
             vm.set_verifier(|prog| {
                 if prog.len() == rbpf::ebpf::INSN_SIZE {
-                    Err(Error::other("Rejected replacement program"))
+                    Err(VerifierError::custom("Rejected replacement program"))
                 } else {
                     Ok(())
                 }
@@ -1086,7 +1088,6 @@ fn test_vm_bpf_to_bpf_call_backward() {
 
 // A conditional jump may fall through: it cannot be the last instruction.
 #[test]
-#[should_panic(expected = "[Verifier] Error: program does not end with EXIT or JA instruction")]
 fn test_verifier_err_no_exit_conditional_jump() {
     let prog = assemble(
         "
@@ -1095,13 +1096,14 @@ fn test_verifier_err_no_exit_conditional_jump() {
         jeq r0, 1, -2",
     )
     .unwrap();
-    let vm = rbpf::EbpfVmNoData::new(Some(&prog)).unwrap();
-    vm.execute_program().unwrap();
+    assert_err!(
+        rbpf::EbpfVmNoData::new(Some(&prog)),
+        Error::Verifier(VerifierError::MissingExit)
+    );
 }
 
 // Execution resumes after a call: it cannot be the last instruction.
 #[test]
-#[should_panic(expected = "[Verifier] Error: program does not end with EXIT or JA instruction")]
 fn test_verifier_err_no_exit_call() {
     let prog = assemble(
         "
@@ -1109,12 +1111,13 @@ fn test_verifier_err_no_exit_call() {
         call 1",
     )
     .unwrap();
-    let vm = rbpf::EbpfVmNoData::new(Some(&prog)).unwrap();
-    vm.execute_program().unwrap();
+    assert_err!(
+        rbpf::EbpfVmNoData::new(Some(&prog)),
+        Error::Verifier(VerifierError::MissingExit)
+    );
 }
 
 #[test]
-#[should_panic(expected = "[Verifier] Error: call to middle of LD_DW at #3 (insn #0)")]
 fn test_verifier_err_call_lddw() {
     let prog = assemble(
         "
@@ -1125,14 +1128,18 @@ fn test_verifier_err_call_lddw() {
         ",
     )
     .unwrap();
-    let vm = rbpf::EbpfVmNoData::new(Some(&prog)).unwrap();
-    vm.execute_program().unwrap();
+    assert_err!(
+        rbpf::EbpfVmNoData::new(Some(&prog)),
+        Error::Verifier(VerifierError::CallToMiddleOfLdDw {
+            target: 3,
+            insn_ptr: 0
+        })
+    );
 }
 
 // Signed division (sdiv) reuses the opcode of the unsigned division, with off = 1. It is not
 // supported, and must not run as an unsigned division.
 #[test]
-#[should_panic(expected = "[Verifier] Error: ALU instruction uses reserved offset field (insn #2)")]
 fn test_verifier_err_sdiv() {
     let prog = &[
         0xb7, 0x00, 0x00, 0x00, 0xf6, 0xff, 0xff, 0xff, // mov64 r0, -10
@@ -1140,22 +1147,25 @@ fn test_verifier_err_sdiv() {
         0x3f, 0x10, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, // sdiv64 r0, r1 (div64 with off = 1)
         0x95, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // exit
     ];
-    let vm = rbpf::EbpfVmNoData::new(Some(prog)).unwrap();
-    vm.execute_program().unwrap();
+    assert_err!(
+        rbpf::EbpfVmNoData::new(Some(prog)),
+        Error::Verifier(VerifierError::AluReservedOffset { insn_ptr: 2 })
+    );
 }
 
 // Sign-extending move (movsx) reuses the opcode of the move, with off = 8, 16 or 32. It is not
 // supported, and must not run as a plain move.
 #[test]
-#[should_panic(expected = "[Verifier] Error: ALU instruction uses reserved offset field (insn #1)")]
 fn test_verifier_err_movsx() {
     let prog = &[
         0xb7, 0x01, 0x00, 0x00, 0x80, 0x00, 0x00, 0x00, // mov64 r1, 0x80
         0xbf, 0x10, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, // movsx64 r0, r1 (mov64 with off = 8)
         0x95, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // exit
     ];
-    let vm = rbpf::EbpfVmNoData::new(Some(prog)).unwrap();
-    vm.execute_program().unwrap();
+    assert_err!(
+        rbpf::EbpfVmNoData::new(Some(prog)),
+        Error::Verifier(VerifierError::AluReservedOffset { insn_ptr: 1 })
+    );
 }
 
 #[test]
@@ -1171,10 +1181,12 @@ fn test_verifier_err_call_reserved_fields() {
         ],
     ];
     for prog in progs {
-        let err = format!("{:?}", rbpf::EbpfVmNoData::new(Some(prog)).err().unwrap());
-        assert!(
-            err.contains("[Verifier] Error: CALL uses reserved fields (insn #0)"),
-            "{err}"
+        assert_err!(
+            rbpf::EbpfVmNoData::new(Some(prog)),
+            Error::Verifier(VerifierError::ReservedFields {
+                insn_name: "CALL",
+                insn_ptr: 0
+            })
         );
     }
 }
@@ -1188,10 +1200,12 @@ fn test_verifier_err_exit_reserved_fields() {
         &[0x95, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00], // exit, imm = 1
     ];
     for prog in progs {
-        let err = format!("{:?}", rbpf::EbpfVmNoData::new(Some(prog)).err().unwrap());
-        assert!(
-            err.contains("[Verifier] Error: EXIT uses reserved fields (insn #0)"),
-            "{err}"
+        assert_err!(
+            rbpf::EbpfVmNoData::new(Some(prog)),
+            Error::Verifier(VerifierError::ReservedFields {
+                insn_name: "EXIT",
+                insn_ptr: 0
+            })
         );
     }
 }
@@ -1216,28 +1230,33 @@ fn test_verifier_err_ja_reserved_fields() {
         ],
     ];
     for prog in progs {
-        let err = format!("{:?}", rbpf::EbpfVmNoData::new(Some(prog)).err().unwrap());
-        assert!(
-            err.contains("[Verifier] Error: JA uses reserved fields (insn #0)"),
-            "{err}"
+        assert_err!(
+            rbpf::EbpfVmNoData::new(Some(prog)),
+            Error::Verifier(VerifierError::ReservedFields {
+                insn_name: "JA",
+                insn_ptr: 0
+            })
         );
     }
 }
 
 #[test]
-#[should_panic(expected = "[Verifier] Error: unsupported call type #2 (insn #0)")]
 fn test_verifier_err_other_type_call() {
     #[rustfmt::skip]
     let prog = &[
         0x85, 0x20, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, // call 1, src=2 (BTF ID call, unsupported)
         0x95, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // exit
     ];
-    let vm = rbpf::EbpfVmNoData::new(Some(prog)).unwrap();
-    vm.execute_program().unwrap();
+    assert_err!(
+        rbpf::EbpfVmNoData::new(Some(prog)),
+        Error::Verifier(VerifierError::UnsupportedCallType {
+            src: 2,
+            insn_ptr: 0
+        })
+    );
 }
 
 #[test]
-#[should_panic(expected = "Error: unsupported call type #2 (insn #0)")]
 fn test_vm_other_type_call() {
     #[rustfmt::skip]
     let prog = &[
@@ -1247,13 +1266,18 @@ fn test_vm_other_type_call() {
     let mut vm = rbpf::EbpfVmNoData::new(None).unwrap();
     vm.set_verifier(|_| Ok(())).unwrap();
     vm.set_program(prog).unwrap();
-    vm.execute_program().unwrap();
+    assert_err!(
+        vm.execute_program(),
+        Error::Interpreter(InterpreterError::UnsupportedCallType {
+            src: 2,
+            insn_ptr: 0
+        })
+    );
 }
 
 // With a custom verifier, the interpreter may run past the end of the program: it must return an
 // error rather than panic.
 #[test]
-#[should_panic(expected = "Error: program fell off the end without reaching an EXIT instruction")]
 fn test_vm_fall_off_end() {
     let prog = assemble(
         "
@@ -1266,12 +1290,14 @@ fn test_vm_fall_off_end() {
     let mut vm = rbpf::EbpfVmNoData::new(None).unwrap();
     vm.set_verifier(|_| Ok(())).unwrap();
     vm.set_program(&prog).unwrap();
-    vm.execute_program().unwrap();
+    assert_err!(
+        vm.execute_program(),
+        Error::Interpreter(InterpreterError::FellOffEnd)
+    );
 }
 // With a custom verifier, the interpreter may meet unknown opcodes: it must return an error rather
 // than panic.
 #[test]
-#[should_panic(expected = "Error: unknown eBPF opcode 0x6 (insn #0)")]
 fn test_vm_unknown_opcode() {
     let prog = &[
         0x06, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // unsupported opcode 0x06
@@ -1280,11 +1306,16 @@ fn test_vm_unknown_opcode() {
     let mut vm = rbpf::EbpfVmNoData::new(None).unwrap();
     vm.set_verifier(|_| Ok(())).unwrap();
     vm.set_program(prog).unwrap();
-    vm.execute_program().unwrap();
+    assert_err!(
+        vm.execute_program(),
+        Error::Interpreter(InterpreterError::UnknownOpcode {
+            opcode: 0x06,
+            insn_ptr: 0
+        })
+    );
 }
 #[cfg(not(windows))]
 #[test]
-#[should_panic(expected = "[JIT] Error: unexpected call type #2 (insn #0)")]
 fn test_vm_jit_other_type_call() {
     #[rustfmt::skip]
     let prog = &[
@@ -1298,12 +1329,16 @@ fn test_vm_jit_other_type_call() {
     let mut exec_mem = alloc_exec_memory();
     #[cfg(not(feature = "std"))]
     vm.set_jit_exec_memory(&mut exec_mem).unwrap();
-    vm.jit_compile().unwrap();
-    unsafe { vm.execute_program_jit().unwrap() };
+    assert_err!(
+        vm.jit_compile(),
+        Error::Jit(JitError::UnsupportedCallType {
+            src: 2,
+            insn_ptr: 0
+        })
+    );
 }
 
 #[test]
-#[should_panic(expected = "Error: out of bounds memory store (insn #7)")]
 fn test_stack_overflow() {
     // The stdw instruction is used to test the stack overflow.
     let test_code = assemble(
@@ -1328,7 +1363,14 @@ fn test_stack_overflow() {
     let mut vm = rbpf::EbpfVmNoData::new(Some(&test_code)).unwrap();
     vm.set_stack_usage_calculator(|_, _, _| 512, Box::new(()))
         .unwrap();
-    vm.execute_program().unwrap();
+    assert_err!(
+        vm.execute_program(),
+        Error::Interpreter(InterpreterError::OutOfBoundsAccess {
+            access_type: AccessType::Store,
+            insn_ptr: 7,
+            ..
+        })
+    );
 }
 
 thread_local! {
@@ -1696,10 +1738,9 @@ fn test_vm_jit_endian_invalid_size() {
         let mut exec_mem = alloc_exec_memory();
         #[cfg(not(feature = "std"))]
         vm.set_jit_exec_memory(&mut exec_mem).unwrap();
-        let err = format!("{:?}", vm.jit_compile().unwrap_err());
-        assert!(
-            err.contains("[JIT] Error: unsupported argument for LE/BE (insn #0)"),
-            "{err}"
+        assert_err!(
+            vm.jit_compile(),
+            Error::Jit(JitError::InvalidEndianSize { insn_ptr: 0 })
         );
     }
 }

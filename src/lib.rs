@@ -31,6 +31,7 @@ extern crate cranelift_module;
 #[cfg(feature = "cranelift")]
 extern crate cranelift_native;
 
+pub use crate::error::{Error, VerifierError};
 use crate::lib::*;
 use byteorder::{ByteOrder, LittleEndian};
 use core::ops::Range;
@@ -42,13 +43,12 @@ pub mod assembler;
 mod cranelift;
 pub mod disassembler;
 pub mod ebpf;
+pub mod error;
 pub mod helpers;
 pub mod insn_builder;
 mod interpreter;
 #[cfg(not(windows))]
 mod jit;
-#[cfg(not(feature = "std"))]
-mod no_std_error;
 mod stack;
 mod verifier;
 
@@ -101,12 +101,8 @@ pub mod lib {
     #[cfg(feature = "std")]
     pub use std::collections::BTreeMap;
 
-    /// In no_std we use a custom implementation of the error which acts as a
-    /// replacement for the io Error.
-    #[cfg(not(feature = "std"))]
-    pub use crate::no_std_error::{Error, ErrorKind};
-    #[cfg(feature = "std")]
-    pub use std::io::{Error, ErrorKind};
+    /// Error type returned by rbpf, re-exported for convenience.
+    pub use crate::error::Error;
 
     #[cfg(not(feature = "std"))]
     pub use alloc::format;
@@ -122,7 +118,7 @@ pub mod lib {
 ///   - Unknown instructions.
 ///   - Bad formed instruction.
 ///   - Unknown eBPF helper index.
-pub type Verifier = fn(prog: &[u8]) -> Result<(), Error>;
+pub type Verifier = fn(prog: &[u8]) -> Result<(), VerifierError>;
 
 /// eBPF helper function.
 pub type Helper = fn(u64, u64, u64, u64, u64) -> u64;
@@ -260,22 +256,23 @@ impl<'a> EbpfVmMbuff<'a> {
         Ok(())
     }
 
-    /// Set a new verifier function. The function should return an `Error` if the program should be
-    /// rejected by the virtual machine. If a program has been loaded to the VM already, the
-    /// verifier is immediately run.
+    /// Set a new verifier function. The function should return a [`VerifierError`] if the program
+    /// should be rejected by the virtual machine. If a program has been loaded to the VM already,
+    /// the verifier is immediately run.
     ///
     /// # Examples
     ///
     /// ```
-    /// use rbpf::lib::{Error, ErrorKind};
+    /// use rbpf::VerifierError;
     /// use rbpf::ebpf;
     ///
     /// // Define a simple verifier function.
-    /// fn verifier(prog: &[u8]) -> Result<(), Error> {
+    /// fn verifier(prog: &[u8]) -> Result<(), VerifierError> {
     ///     let last_insn = ebpf::get_insn(prog, (prog.len() / ebpf::INSN_SIZE) - 1);
     ///     if last_insn.opc != ebpf::EXIT {
-    ///         return Err(Error::new(ErrorKind::Other,
-    ///                    "[Verifier] Error: program does not end with “EXIT” instruction"));
+    ///         return Err(VerifierError::custom(
+    ///             "program does not end with “EXIT” instruction",
+    ///         ));
     ///     }
     ///     Ok(())
     /// }
@@ -305,8 +302,6 @@ impl<'a> EbpfVmMbuff<'a> {
     /// # Examples
     ///
     /// ```
-    /// use rbpf::lib::{Error, ErrorKind};
-    /// use rbpf::ebpf;
     /// use core::any::Any;
     /// // Define a simple stack usage calculator function.
     /// fn calculator(prog: &[u8], pc: usize, data: &mut dyn Any) -> u16 {
@@ -520,9 +515,7 @@ impl<'a> EbpfVmMbuff<'a> {
     pub fn jit_compile(&mut self) -> Result<(), Error> {
         let prog = match self.prog {
             Some(prog) => prog,
-            None => Err(Error::other(
-                "Error: No program set, call prog_set() to load one",
-            ))?,
+            None => Err(Error::NoProgram)?,
         };
         #[cfg(feature = "std")]
         {
@@ -533,10 +526,7 @@ impl<'a> EbpfVmMbuff<'a> {
             let exec_memory = match self.custom_exec_memory.take() {
                 Some(memory) => memory,
                 None => {
-                    return Err(Error::new(
-                        ErrorKind::Other,
-                        "Error: No custom executable memory set, call set_jit_exec_memory() to set one",
-                    ))?;
+                    return Err(Error::NoExecMemory);
                 }
             };
             self.jit = Some(jit::JitMemory::new(
@@ -625,7 +615,7 @@ impl<'a> EbpfVmMbuff<'a> {
                     0,
                     0,
                 )),
-                None => Err(Error::other("Error: program has not been JIT-compiled")),
+                None => Err(Error::NotJitCompiled),
             }
         }
     }
@@ -655,10 +645,7 @@ impl<'a> EbpfVmMbuff<'a> {
 
         let prog = match self.prog {
             Some(prog) => prog,
-            None => Err(Error::new(
-                ErrorKind::Other,
-                "Error: No program set, call prog_set() to load one",
-            ))?,
+            None => Err(Error::NoProgram)?,
         };
 
         let compiler = CraneliftCompiler::new(self.helpers.clone())?;
@@ -724,10 +711,7 @@ impl<'a> EbpfVmMbuff<'a> {
         // should be stored; this is what happens with struct EbpfVmFixedMbuff.
         match &self.cranelift_prog {
             Some(prog) => Ok(prog.execute(mem_ptr, mem.len(), mbuff.as_mut_ptr(), mbuff.len())),
-            None => Err(Error::new(
-                ErrorKind::Other,
-                "Error: program has not been compiled with cranelift",
-            )),
+            None => Err(Error::NotCraneliftCompiled),
         }
     }
 }
@@ -833,7 +817,7 @@ impl<'a> EbpfVmFixedMbuff<'a> {
         let buff_len = data_offset
             .max(data_end_offset)
             .checked_add(8)
-            .ok_or_else(|| Error::other("Error: data_offset or data_end_offset too large"))?;
+            .ok_or(Error::MbuffOffsetsTooLarge)?;
         let buffer = vec![0u8; buff_len];
         let mbuff = MetaBuff {
             data_offset,
@@ -884,7 +868,7 @@ impl<'a> EbpfVmFixedMbuff<'a> {
         let buff_len = data_offset
             .max(data_end_offset)
             .checked_add(8)
-            .ok_or_else(|| Error::other("Error: data_offset or data_end_offset too large"))?;
+            .ok_or(Error::MbuffOffsetsTooLarge)?;
         let buffer = vec![0u8; buff_len];
         self.parent.set_program(prog)?;
         self.mbuff.buffer = buffer;
@@ -893,22 +877,23 @@ impl<'a> EbpfVmFixedMbuff<'a> {
         Ok(())
     }
 
-    /// Set a new verifier function. The function should return an `Error` if the program should be
-    /// rejected by the virtual machine. If a program has been loaded to the VM already, the
-    /// verifier is immediately run.
+    /// Set a new verifier function. The function should return a [`VerifierError`] if the program
+    /// should be rejected by the virtual machine. If a program has been loaded to the VM already,
+    /// the verifier is immediately run.
     ///
     /// # Examples
     ///
     /// ```
-    /// use rbpf::lib::{Error, ErrorKind};
+    /// use rbpf::VerifierError;
     /// use rbpf::ebpf;
     ///
     /// // Define a simple verifier function.
-    /// fn verifier(prog: &[u8]) -> Result<(), Error> {
+    /// fn verifier(prog: &[u8]) -> Result<(), VerifierError> {
     ///     let last_insn = ebpf::get_insn(prog, (prog.len() / ebpf::INSN_SIZE) - 1);
     ///     if last_insn.opc != ebpf::EXIT {
-    ///         return Err(Error::new(ErrorKind::Other,
-    ///                    "[Verifier] Error: program does not end with “EXIT” instruction"));
+    ///         return Err(VerifierError::custom(
+    ///             "program does not end with “EXIT” instruction",
+    ///         ));
     ///     }
     ///     Ok(())
     /// }
@@ -934,8 +919,6 @@ impl<'a> EbpfVmFixedMbuff<'a> {
     /// # Examples
     ///
     /// ```
-    /// use rbpf::lib::{Error, ErrorKind};
-    /// use rbpf::ebpf;
     /// use core::any::Any;
     /// // Define a simple stack usage calculator function.
     /// fn calculator(prog: &[u8], pc: usize, data: &mut dyn Any) -> u16 {
@@ -1112,10 +1095,11 @@ impl<'a> EbpfVmFixedMbuff<'a> {
         if self.mbuff.data_offset.saturating_add(8) > l
             || self.mbuff.data_end_offset.saturating_add(8) > l
         {
-            Err(Error::other(format!(
-                "Error: buffer too small ({:?}), cannot use data_offset {:?} and data_end_offset {:?}",
-                l, self.mbuff.data_offset, self.mbuff.data_end_offset
-            )))?;
+            Err(Error::MbuffTooSmall {
+                len: l,
+                data_offset: self.mbuff.data_offset,
+                data_end_offset: self.mbuff.data_end_offset,
+            })?;
         }
         LittleEndian::write_u64(
             &mut self.mbuff.buffer[(self.mbuff.data_offset)..],
@@ -1155,9 +1139,7 @@ impl<'a> EbpfVmFixedMbuff<'a> {
     pub fn jit_compile(&mut self) -> Result<(), Error> {
         let prog = match self.parent.prog {
             Some(prog) => prog,
-            None => Err(Error::other(
-                "Error: No program set, call prog_set() to load one",
-            ))?,
+            None => Err(Error::NoProgram)?,
         };
         #[cfg(feature = "std")]
         {
@@ -1168,10 +1150,7 @@ impl<'a> EbpfVmFixedMbuff<'a> {
             let exec_memory = match self.parent.custom_exec_memory.take() {
                 Some(memory) => memory,
                 None => {
-                    return Err(Error::new(
-                        ErrorKind::Other,
-                        "Error: No custom executable memory set, call set_jit_exec_memory() to set one",
-                    ))?;
+                    return Err(Error::NoExecMemory);
                 }
             };
             self.parent.jit = Some(jit::JitMemory::new(
@@ -1254,7 +1233,7 @@ impl<'a> EbpfVmFixedMbuff<'a> {
                     self.mbuff.data_offset,
                     self.mbuff.data_end_offset,
                 )),
-                None => Err(Error::other("Error: program has not been JIT-compiled")),
+                None => Err(Error::NotJitCompiled),
             }
         }
     }
@@ -1288,10 +1267,7 @@ impl<'a> EbpfVmFixedMbuff<'a> {
 
         let prog = match self.parent.prog {
             Some(prog) => prog,
-            None => Err(Error::new(
-                ErrorKind::Other,
-                "Error: No program set, call prog_set() to load one",
-            ))?,
+            None => Err(Error::NoProgram)?,
         };
 
         let compiler = CraneliftCompiler::new(self.parent.helpers.clone())?;
@@ -1350,13 +1326,11 @@ impl<'a> EbpfVmFixedMbuff<'a> {
         if self.mbuff.data_offset.saturating_add(8) > l
             || self.mbuff.data_end_offset.saturating_add(8) > l
         {
-            Err(Error::new(
-                ErrorKind::Other,
-                format!(
-                    "Error: buffer too small ({:?}), cannot use data_offset {:?} and data_end_offset {:?}",
-                    l, self.mbuff.data_offset, self.mbuff.data_end_offset
-                ),
-            ))?;
+            Err(Error::MbuffTooSmall {
+                len: l,
+                data_offset: self.mbuff.data_offset,
+                data_end_offset: self.mbuff.data_end_offset,
+            })?;
         }
         LittleEndian::write_u64(
             &mut self.mbuff.buffer[(self.mbuff.data_offset)..],
@@ -1374,10 +1348,7 @@ impl<'a> EbpfVmFixedMbuff<'a> {
                 self.mbuff.buffer.as_mut_ptr(),
                 self.mbuff.buffer.len(),
             )),
-            None => Err(Error::new(
-                ErrorKind::Other,
-                "Error: program has not been compiled with cranelift",
-            )),
+            None => Err(Error::NotCraneliftCompiled),
         }
     }
 }
@@ -1462,22 +1433,23 @@ impl<'a> EbpfVmRaw<'a> {
         Ok(())
     }
 
-    /// Set a new verifier function. The function should return an `Error` if the program should be
-    /// rejected by the virtual machine. If a program has been loaded to the VM already, the
-    /// verifier is immediately run.
+    /// Set a new verifier function. The function should return a [`VerifierError`] if the program
+    /// should be rejected by the virtual machine. If a program has been loaded to the VM already,
+    /// the verifier is immediately run.
     ///
     /// # Examples
     ///
     /// ```
-    /// use rbpf::lib::{Error, ErrorKind};
+    /// use rbpf::VerifierError;
     /// use rbpf::ebpf;
     ///
     /// // Define a simple verifier function.
-    /// fn verifier(prog: &[u8]) -> Result<(), Error> {
+    /// fn verifier(prog: &[u8]) -> Result<(), VerifierError> {
     ///     let last_insn = ebpf::get_insn(prog, (prog.len() / ebpf::INSN_SIZE) - 1);
     ///     if last_insn.opc != ebpf::EXIT {
-    ///         return Err(Error::new(ErrorKind::Other,
-    ///                    "[Verifier] Error: program does not end with “EXIT” instruction"));
+    ///         return Err(VerifierError::custom(
+    ///             "program does not end with “EXIT” instruction",
+    ///         ));
     ///     }
     ///     Ok(())
     /// }
@@ -1503,8 +1475,6 @@ impl<'a> EbpfVmRaw<'a> {
     /// # Examples
     ///
     /// ```
-    /// use rbpf::lib::{Error, ErrorKind};
-    /// use rbpf::ebpf;
     /// use core::any::Any;
     /// // Define a simple stack usage calculator function.
     /// fn calculator(prog: &[u8], pc: usize, data: &mut dyn Any) -> u16 {
@@ -1686,9 +1656,7 @@ impl<'a> EbpfVmRaw<'a> {
     pub fn jit_compile(&mut self) -> Result<(), Error> {
         let prog = match self.parent.prog {
             Some(prog) => prog,
-            None => Err(Error::other(
-                "Error: No program set, call prog_set() to load one",
-            ))?,
+            None => Err(Error::NoProgram)?,
         };
         #[cfg(feature = "std")]
         {
@@ -1704,10 +1672,7 @@ impl<'a> EbpfVmRaw<'a> {
             let exec_memory = match self.parent.custom_exec_memory.take() {
                 Some(memory) => memory,
                 None => {
-                    return Err(Error::new(
-                        ErrorKind::Other,
-                        "Error: No custom executable memory set, call set_jit_exec_memory() to set one",
-                    ))?;
+                    return Err(Error::NoExecMemory);
                 }
             };
             self.parent.jit = Some(jit::JitMemory::new(
@@ -1788,10 +1753,7 @@ impl<'a> EbpfVmRaw<'a> {
 
         let prog = match self.parent.prog {
             Some(prog) => prog,
-            None => Err(Error::new(
-                ErrorKind::Other,
-                "Error: No program set, call prog_set() to load one",
-            ))?,
+            None => Err(Error::NoProgram)?,
         };
 
         let compiler = CraneliftCompiler::new(self.parent.helpers.clone())?;
@@ -1925,22 +1887,23 @@ impl<'a> EbpfVmNoData<'a> {
         Ok(())
     }
 
-    /// Set a new verifier function. The function should return an `Error` if the program should be
-    /// rejected by the virtual machine. If a program has been loaded to the VM already, the
-    /// verifier is immediately run.
+    /// Set a new verifier function. The function should return a [`VerifierError`] if the program
+    /// should be rejected by the virtual machine. If a program has been loaded to the VM already,
+    /// the verifier is immediately run.
     ///
     /// # Examples
     ///
     /// ```
-    /// use rbpf::lib::{Error, ErrorKind};
+    /// use rbpf::VerifierError;
     /// use rbpf::ebpf;
     ///
     /// // Define a simple verifier function.
-    /// fn verifier(prog: &[u8]) -> Result<(), Error> {
+    /// fn verifier(prog: &[u8]) -> Result<(), VerifierError> {
     ///     let last_insn = ebpf::get_insn(prog, (prog.len() / ebpf::INSN_SIZE) - 1);
     ///     if last_insn.opc != ebpf::EXIT {
-    ///         return Err(Error::new(ErrorKind::Other,
-    ///                    "[Verifier] Error: program does not end with “EXIT” instruction"));
+    ///         return Err(VerifierError::custom(
+    ///             "program does not end with “EXIT” instruction",
+    ///         ));
     ///     }
     ///     Ok(())
     /// }
@@ -1966,8 +1929,6 @@ impl<'a> EbpfVmNoData<'a> {
     /// # Examples
     ///
     /// ```
-    /// use rbpf::lib::{Error, ErrorKind};
-    /// use rbpf::ebpf;
     /// use core::any::Any;
     /// // Define a simple stack usage calculator function.
     /// fn calculator(prog: &[u8], pc: usize, data: &mut dyn Any) -> u16 {

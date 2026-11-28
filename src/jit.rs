@@ -7,9 +7,8 @@
 
 #![allow(clippy::single_match)]
 
-#[cfg(not(feature = "std"))]
-use crate::ErrorKind;
-use crate::{Error, HashMap, Vec, ebpf, format, vec};
+use crate::error::JitError;
+use crate::{Error, HashMap, Vec, ebpf, vec};
 use core::fmt::Error as FormatterError;
 use core::fmt::Formatter;
 use core::mem;
@@ -786,9 +785,7 @@ impl JitCompiler {
                         // mov dst32, dst32 (zero-extends)
                         32 => self.emit_alu32(mem, 0x89, dst, dst),
                         64 => {},
-                        _ => Err(Error::other(format!(
-                            "[JIT] Error: unsupported argument for LE/BE (insn #{insn_ptr:?})"
-                        )))?,
+                        _ => Err(JitError::InvalidEndianSize { insn_ptr })?,
                     }
                 },
                 ebpf::BE         => {
@@ -807,9 +804,7 @@ impl JitCompiler {
                             self.emit1(mem, 0x0f);
                             self.emit1(mem, 0xc8 | (dst & 0b111));
                         }
-                        _ => Err(Error::other(format!(
-                            "[JIT] Error: unsupported argument for LE/BE (insn #{insn_ptr:?})"
-                        )))?,
+                        _ => Err(JitError::InvalidEndianSize { insn_ptr })?,
                     }
                 },
 
@@ -1039,12 +1034,7 @@ impl JitCompiler {
                                 self.emit_mov(mem, R9, RCX);
                                 self.emit_call(mem, *helper as usize);
                             } else {
-                                Err(Error::other(
-                                    format!(
-                                        "[JIT] Error: unknown helper function (id: {:#x})",
-                                        insn.imm as u32
-                                    )
-                                ))?;
+                                Err(JitError::UnknownHelper { id: insn.imm as u32 })?;
                             };
                         }
                         0x1 => {
@@ -1052,27 +1042,17 @@ impl JitCompiler {
                             self.emit_local_call(mem, target_pc);
                         }
                         _ => {
-                            Err(Error::other(
-                                format!(
-                                    "[JIT] Error: unexpected call type #{:?} (insn #{insn_ptr:?})",
-                                    insn.src
-                                )
-                            ))?;
+                            Err(JitError::UnsupportedCallType { src: insn.src, insn_ptr })?;
                         }
                     }
                 }
-                ebpf::TAIL_CALL  => { unimplemented!() },
+                ebpf::TAIL_CALL  => Err(JitError::TailCallUnsupported { insn_ptr })?,
                 ebpf::EXIT       => {
                     self.emit1(mem, 0xc3); // ret
                 }
 
                 _                => {
-                    Err(Error::other(
-                        format!(
-                            "[JIT] Error: unknown eBPF opcode {:#2x} (insn #{insn_ptr:?})",
-                            insn.opc
-                        ),
-                    ))?;
+                    Err(JitError::UnknownOpcode { opcode: insn.opc, insn_ptr })?;
                 }
             };
 
@@ -1187,7 +1167,7 @@ impl<'a> JitMemory<'a> {
             )
         };
         if ptr == libc::MAP_FAILED {
-            return Err(Error::last_os_error());
+            return Err(JitError::MemoryAllocation(std::io::Error::last_os_error()).into());
         }
         let contents: &'a mut [u8] = unsafe { std::slice::from_raw_parts_mut(ptr.cast(), size) };
 
@@ -1207,11 +1187,8 @@ impl<'a> JitMemory<'a> {
         // Make the code executable, and no longer writable.
         let rc = unsafe { libc::mprotect(ptr, size, libc::PROT_READ | libc::PROT_EXEC) };
         if rc != 0 {
-            let err = Error::last_os_error();
-            return Err(Error::new(
-                err.kind(),
-                format!("[JIT] Error: failed to make JIT memory executable: {err}"),
-            ));
+            let err = std::io::Error::last_os_error();
+            return Err(JitError::MemoryProtection(err).into());
         }
         mem.write_enabled = false;
 
@@ -1234,16 +1211,14 @@ impl<'a> JitMemory<'a> {
 
         let contents = executable_memory;
         if contents.len() < size {
-            return Err(Error::new(
-                ErrorKind::Other,
-                "Executable memory is too small",
-            ));
+            return Err(JitError::ExecMemoryTooSmall {
+                len: contents.len(),
+                required: size,
+            }
+            .into());
         }
         if contents.as_ptr() as usize % PAGE_SIZE != 0 {
-            return Err(Error::new(
-                ErrorKind::Other,
-                "Executable memory is not aligned",
-            ));
+            return Err(JitError::ExecMemoryNotAligned.into());
         }
 
         let mut mem = JitMemory {
