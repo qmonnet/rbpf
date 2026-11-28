@@ -19,10 +19,13 @@
 #![cfg(not(windows))]
 
 extern crate rbpf;
+#[macro_use]
 mod common;
 
 use common::{TCP_SACK_ASM, TCP_SACK_MATCH, TCP_SACK_NOMATCH};
+use rbpf::Error;
 use rbpf::assembler::assemble;
+use rbpf::error::JitError;
 use rbpf::helpers;
 
 #[cfg(not(feature = "std"))]
@@ -674,7 +677,6 @@ fn test_jit_early_exit() {
 //}
 
 #[test]
-#[should_panic(expected = "[JIT] Error: unknown helper function (id: 0x3f)")]
 fn test_jit_err_call_unreg() {
     let prog = assemble(
         "
@@ -693,10 +695,10 @@ fn test_jit_err_call_unreg() {
     let mut exec_mem = alloc_exec_memory();
     #[cfg(not(feature = "std"))]
     vm.set_jit_exec_memory(&mut exec_mem).unwrap();
-    vm.jit_compile().unwrap();
-    unsafe {
-        vm.execute_program_jit().unwrap();
-    }
+    assert_err!(
+        vm.jit_compile(),
+        Error::Jit(JitError::UnknownHelper { id: 0x3f })
+    );
 }
 
 #[test]

@@ -3,7 +3,22 @@
 // Copyright 2015 Big Switch Networks, Inc
 // Copyright 2016 6WIND S.A. <quentin.monnet@6wind.com>
 
-// Assembly code and data for tcp_sack testcases.
+// Assembly code and data for tcp_sack testcases, and test helpers.
+
+/// Assert that an expression evaluates to an `Err` whose value matches the given pattern.
+#[allow(unused_macros)]
+macro_rules! assert_err {
+    ($result:expr, $pattern:pat $(,)?) => {
+        match $result {
+            Ok(_) => panic!("expected an error matching `{}`", stringify!($pattern)),
+            Err(err) => assert!(
+                matches!(err, $pattern),
+                "expected an error matching `{}`, got: {err:?}",
+                stringify!($pattern)
+            ),
+        }
+    };
+}
 
 #[allow(dead_code)]
 pub const TCP_SACK_ASM: &str = "

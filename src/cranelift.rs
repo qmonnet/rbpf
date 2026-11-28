@@ -21,7 +21,7 @@ use crate::ebpf::{
 };
 use crate::lib::*;
 
-use super::Error;
+use crate::error::{CraneliftError, Error};
 
 pub type JittedFunction = extern "C" fn(
     *mut u8, // mem_ptr
@@ -65,11 +65,7 @@ impl CraneliftCompiler {
         flag_builder.enable("enable_probestack").unwrap();
         flag_builder.set("probestack_strategy", "inline").unwrap();
 
-        let isa_builder = cranelift_native::builder().map_err(|msg| {
-            Error::other(format!(
-                "[CRANELIFT] Error: host machine is not supported: {msg}"
-            ))
-        })?;
+        let isa_builder = cranelift_native::builder().map_err(CraneliftError::UnsupportedHost)?;
         let isa = isa_builder
             .finish(settings::Flags::new(flag_builder))
             .unwrap();
@@ -152,12 +148,10 @@ impl CraneliftCompiler {
 
         self.module
             .define_function(func_id, &mut ctx)
-            .map_err(|e| Error::other(format!("[CRANELIFT] Error: cannot define function: {e}")))?;
-        self.module.finalize_definitions().map_err(|e| {
-            Error::other(format!(
-                "[CRANELIFT] Error: cannot finalize definitions: {e}"
-            ))
-        })?;
+            .map_err(|e| CraneliftError::DefineFunction(Box::new(e)))?;
+        self.module
+            .finalize_definitions()
+            .map_err(|e| CraneliftError::FinalizeDefinitions(Box::new(e)))?;
         self.module.clear_context(&mut ctx);
 
         Ok(CraneliftProgram::new(self.module, func_id))
@@ -608,9 +602,7 @@ impl CraneliftCompiler {
                         16 => I16,
                         32 => I32,
                         64 => I64,
-                        _ => Err(Error::other(format!(
-                            "[CRANELIFT] Error: unsupported argument for LE/BE (insn #{insn_ptr})"
-                        )))?,
+                        _ => Err(CraneliftError::InvalidEndianSize { insn_ptr })?,
                     };
 
                     // Even when no byte swap is needed, the value must be truncated to the
@@ -931,22 +923,14 @@ impl CraneliftCompiler {
                 // changed after the program has been verified.
                 ebpf::CALL => {
                     if insn.src != 0 {
-                        Err(Error::other(format!(
-                            "[CRANELIFT] Error: eBPF-to-eBPF calls are not supported by the Cranelift backend (insn #{insn_ptr})"
-                        )))?;
+                        Err(CraneliftError::LocalCallUnsupported { insn_ptr })?;
                     }
                     let func_ref = self
                         .helper_func_refs
                         .get(&(insn.imm as u32))
                         .copied()
-                        .ok_or_else(|| {
-                            Error::new(
-                                ErrorKind::Other,
-                                format!(
-                                    "[CRANELIFT] Error: unknown helper function (id: {:#x})",
-                                    insn.imm as u32
-                                ),
-                            )
+                        .ok_or(CraneliftError::UnknownHelper {
+                            id: insn.imm as u32,
                         })?;
 
                     let arg0 = bcx.use_var(self.registers[1]);
@@ -960,17 +944,16 @@ impl CraneliftCompiler {
                     // Helpers always return their result in r0.
                     bcx.def_var(self.registers[0], ret);
                 }
-                ebpf::TAIL_CALL => Err(Error::other(format!(
-                    "[CRANELIFT] Error: TAIL_CALL is not supported (insn #{insn_ptr})"
-                )))?,
+                ebpf::TAIL_CALL => Err(CraneliftError::TailCallUnsupported { insn_ptr })?,
                 ebpf::EXIT => {
                     let ret = bcx.use_var(self.registers[0]);
                     bcx.ins().return_(&[ret]);
                     self.filled_blocks.insert(bcx.current_block().unwrap());
                 }
-                _ => Err(Error::other(format!(
-                    "[CRANELIFT] Error: unsupported instruction {insn:?} (insn #{insn_ptr})"
-                )))?,
+                _ => Err(CraneliftError::UnsupportedInstruction {
+                    insn: insn.clone(),
+                    insn_ptr,
+                })?,
             }
 
             insn_ptr += 1;
@@ -1246,11 +1229,7 @@ impl CraneliftCompiler {
     ) -> Result<(), Error> {
         let target_pc: u32 = (insn_ptr as isize + insn.off as isize + 1)
             .try_into()
-            .map_err(|_| {
-                Error::other(format!(
-                    "[CRANELIFT] Error: jump out of code (insn #{insn_ptr})"
-                ))
-            })?;
+            .map_err(|_| CraneliftError::JumpOutOfCode { insn_ptr })?;
         let insn_ptr = insn_ptr as u32;
         let next_pc: u32 = insn_ptr + 1;
 

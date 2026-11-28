@@ -19,93 +19,84 @@
 // Contrary to the verifier of the Linux kernel, this one does not modify the bytecode at all.
 
 use crate::ebpf;
-use crate::lib::*;
+use crate::error::VerifierError;
 
-fn reject<S: AsRef<str>>(msg: S) -> Result<(), Error> {
-    let full_msg = format!("[Verifier] Error: {}", msg.as_ref());
-    Err(Error::other(full_msg))
-}
-
-fn check_prog_len(prog: &[u8]) -> Result<(), Error> {
+fn check_prog_len(prog: &[u8]) -> Result<(), VerifierError> {
     if !prog.len().is_multiple_of(ebpf::INSN_SIZE) {
-        reject(format!(
-            "eBPF program length must be a multiple of {:?} octets",
-            ebpf::INSN_SIZE
-        ))?;
+        return Err(VerifierError::InvalidProgLen {
+            insn_size: ebpf::INSN_SIZE,
+        });
     }
     if prog.len() > ebpf::PROG_MAX_SIZE {
-        reject(format!(
-            "eBPF program length limited to {:?}, here {:?}",
-            ebpf::PROG_MAX_INSNS,
-            prog.len() / ebpf::INSN_SIZE
-        ))?;
+        return Err(VerifierError::ProgTooLong {
+            max: ebpf::PROG_MAX_INSNS,
+            len: prog.len() / ebpf::INSN_SIZE,
+        });
     }
 
     if prog.is_empty() {
-        reject("no program set, call set_program() to load one")?;
+        return Err(VerifierError::EmptyProg);
     }
     // The last instruction must be one that never falls through: EXIT, or an unconditional jump.
     // Conditional jumps and calls would let execution run past the end of the program.
     let last_opc = ebpf::get_insn(prog, (prog.len() / ebpf::INSN_SIZE) - 1).opc;
     if last_opc != ebpf::EXIT && last_opc != ebpf::JA {
-        reject("program does not end with EXIT or JA instruction")?;
+        return Err(VerifierError::MissingExit);
     }
 
     Ok(())
 }
 
-fn check_imm_endian(insn: &ebpf::Insn, insn_ptr: usize) -> Result<(), Error> {
+fn check_imm_endian(insn: &ebpf::Insn, insn_ptr: usize) -> Result<(), VerifierError> {
     match insn.imm {
         16 | 32 | 64 => Ok(()),
-        _ => reject(format!(
-            "unsupported argument for LE/BE (insn #{insn_ptr:?})"
-        )),
+        _ => Err(VerifierError::InvalidEndianSize { insn_ptr }),
     }
 }
 
 // As in the Linux kernel, reject legacy packet loads (LD_ABS_* and LD_IND_*) using reserved fields:
 // the result always goes to R0, the offset field is unused, LD_ABS_* has no source register, and
 // the 64-bit size is not supported.
-fn check_ld_abs_ind(insn: &ebpf::Insn, insn_ptr: usize) -> Result<(), Error> {
+fn check_ld_abs_ind(insn: &ebpf::Insn, insn_ptr: usize) -> Result<(), VerifierError> {
     let is_abs = insn.opc & 0xe0 == ebpf::BPF_ABS;
     let is_dw = insn.opc & 0x18 == ebpf::BPF_DW;
     if insn.dst != 0 || insn.off != 0 || is_dw || (is_abs && insn.src != 0) {
-        reject(format!(
-            "BPF_LD_[ABS|IND] uses reserved fields (insn #{insn_ptr:?})"
-        ))?;
+        return Err(VerifierError::LdAbsIndReservedFields { insn_ptr });
     }
     Ok(())
 }
 
-fn check_load_dw(prog: &[u8], insn_ptr: usize) -> Result<(), Error> {
+fn check_load_dw(prog: &[u8], insn_ptr: usize) -> Result<(), VerifierError> {
     // We know we can reach next insn since we enforce an EXIT insn at the end of program, while
     // this function should be called only for LD_DW insn, that cannot be last in program.
     let next_insn = ebpf::get_insn(prog, insn_ptr + 1);
     if next_insn.opc != 0 {
-        reject(format!("incomplete LD_DW instruction (insn #{insn_ptr:?})"))?;
+        return Err(VerifierError::IncompleteLdDw { insn_ptr });
     }
 
     Ok(())
 }
 
-fn check_jmp_offset(prog: &[u8], insn_ptr: usize) -> Result<(), Error> {
+fn check_jmp_offset(prog: &[u8], insn_ptr: usize) -> Result<(), VerifierError> {
     let insn = ebpf::get_insn(prog, insn_ptr);
     if insn.off == -1 {
-        reject(format!("infinite loop (insn #{insn_ptr:?})"))?;
+        return Err(VerifierError::InfiniteLoop { insn_ptr });
     }
 
     let dst_insn_ptr = insn_ptr as isize + 1 + insn.off as isize;
     if dst_insn_ptr < 0 || dst_insn_ptr as usize >= (prog.len() / ebpf::INSN_SIZE) {
-        reject(format!(
-            "jump out of code to #{dst_insn_ptr:?} (insn #{insn_ptr:?})"
-        ))?;
+        return Err(VerifierError::JumpOutOfCode {
+            target: dst_insn_ptr,
+            insn_ptr,
+        });
     }
 
     let dst_insn = ebpf::get_insn(prog, dst_insn_ptr as usize);
     if dst_insn.opc == 0 {
-        reject(format!(
-            "jump to middle of LD_DW at #{dst_insn_ptr:?} (insn #{insn_ptr:?})"
-        ))?;
+        return Err(VerifierError::JumpToMiddleOfLdDw {
+            target: dst_insn_ptr,
+            insn_ptr,
+        });
     }
 
     Ok(())
@@ -114,30 +105,26 @@ fn check_jmp_offset(prog: &[u8], insn_ptr: usize) -> Result<(), Error> {
 // Instructions not supported by rbpf (for example, ISA v4 instructions such as sdiv, smod or movsx)
 // reuse existing opcodes with non-zero values in fields that are otherwise reserved. Reject them
 // rather than silently executing them as the older instruction.
-fn check_alu_reserved(insn: &ebpf::Insn, insn_ptr: usize) -> Result<(), Error> {
+fn check_alu_reserved(insn: &ebpf::Insn, insn_ptr: usize) -> Result<(), VerifierError> {
     if insn.off != 0 {
-        reject(format!(
-            "ALU instruction uses reserved offset field (insn #{insn_ptr:?})"
-        ))?;
+        return Err(VerifierError::AluReservedOffset { insn_ptr });
     }
     Ok(())
 }
 
-fn check_registers(insn: &ebpf::Insn, store: bool, insn_ptr: usize) -> Result<(), Error> {
+fn check_registers(insn: &ebpf::Insn, store: bool, insn_ptr: usize) -> Result<(), VerifierError> {
     if insn.src > 10 {
-        reject(format!("invalid source register (insn #{insn_ptr:?})"))?;
+        return Err(VerifierError::InvalidSrcRegister { insn_ptr });
     }
 
     match (insn.dst, store) {
         (0..=9, _) | (10, true) => Ok(()),
-        (10, false) => reject(format!(
-            "cannot write into register r10 (insn #{insn_ptr:?})"
-        )),
-        (_, _) => reject(format!("invalid destination register (insn #{insn_ptr:?})")),
+        (10, false) => Err(VerifierError::WriteToR10 { insn_ptr }),
+        (_, _) => Err(VerifierError::InvalidDstRegister { insn_ptr }),
     }
 }
 
-pub fn check(prog: &[u8]) -> Result<(), Error> {
+pub fn check(prog: &[u8]) -> Result<(), VerifierError> {
     check_prog_len(prog)?;
 
     let mut insn_ptr: usize = 0;
@@ -190,17 +177,13 @@ pub fn check(prog: &[u8]) -> Result<(), Error> {
             ebpf::ST_W_XADD  => {
                 // Same opcode as BPF atomic stores; legacy XADD uses imm == 0.
                 if insn.imm != 0 {
-                    reject(format!(
-                        "atomic operations other than legacy XADD are not supported (insn #{insn_ptr:?})"
-                    ))?;
+                    return Err(VerifierError::UnsupportedAtomic { insn_ptr });
                 }
                 store = true;
             },
             ebpf::ST_DW_XADD => {
                 if insn.imm != 0 {
-                    reject(format!(
-                        "atomic operations other than legacy XADD are not supported (insn #{insn_ptr:?})"
-                    ))?;
+                    return Err(VerifierError::UnsupportedAtomic { insn_ptr });
                 }
                 store = true;
             },
@@ -264,7 +247,7 @@ pub fn check(prog: &[u8]) -> Result<(), Error> {
             // BPF_JMP class
             ebpf::JA         => {
                 if insn.dst != 0 || insn.src != 0 || insn.imm != 0 {
-                    reject(format!("JA uses reserved fields (insn #{insn_ptr:?})"))?;
+                    return Err(VerifierError::ReservedFields { insn_name: "JA", insn_ptr });
                 }
                 check_jmp_offset(prog, insn_ptr)?;
             },
@@ -317,7 +300,7 @@ pub fn check(prog: &[u8]) -> Result<(), Error> {
 
             ebpf::CALL       => {
                 if insn.dst != 0 || insn.off != 0 {
-                    reject(format!("CALL uses reserved fields (insn #{insn_ptr:?})"))?;
+                    return Err(VerifierError::ReservedFields { insn_name: "CALL", insn_ptr });
                 }
                 let src = insn.src;
                 match src {
@@ -325,24 +308,24 @@ pub fn check(prog: &[u8]) -> Result<(), Error> {
                     1 => {
                         let dst_insn_ptr = insn_ptr as isize + 1 + insn.imm as isize;
                         if dst_insn_ptr < 0 || dst_insn_ptr as usize >= (prog.len() / ebpf::INSN_SIZE) {
-                            reject(format!("call out of code to #{dst_insn_ptr:?} (insn #{insn_ptr:?})"))?;
+                            return Err(VerifierError::CallOutOfCode { target: dst_insn_ptr, insn_ptr });
                         }
                         if ebpf::get_insn(prog, dst_insn_ptr as usize).opc == 0 {
-                            reject(format!("call to middle of LD_DW at #{dst_insn_ptr:?} (insn #{insn_ptr:?})"))?;
+                            return Err(VerifierError::CallToMiddleOfLdDw { target: dst_insn_ptr, insn_ptr });
                         }
                     }
-                    _ => { reject(format!("unsupported call type #{src:?} (insn #{insn_ptr:?})"))?; }
+                    _ => return Err(VerifierError::UnsupportedCallType { src, insn_ptr }),
                 }
             },
-            ebpf::TAIL_CALL  => { reject(format!("TAIL_CALL is not supported (insn #{insn_ptr:?})"))?; },
+            ebpf::TAIL_CALL  => return Err(VerifierError::TailCallUnsupported { insn_ptr }),
             ebpf::EXIT       => {
                 if insn.dst != 0 || insn.src != 0 || insn.off != 0 || insn.imm != 0 {
-                    reject(format!("EXIT uses reserved fields (insn #{insn_ptr:?})"))?;
+                    return Err(VerifierError::ReservedFields { insn_name: "EXIT", insn_ptr });
                 }
             },
 
             _                => {
-                reject(format!("unknown eBPF opcode {:#2x} (insn #{insn_ptr:?})", insn.opc))?;
+                return Err(VerifierError::UnknownOpcode { opcode: insn.opc, insn_ptr });
             },
         };
 
@@ -353,7 +336,7 @@ pub fn check(prog: &[u8]) -> Result<(), Error> {
 
     // insn_ptr should now be equal to number of instructions.
     if insn_ptr != prog.len() / ebpf::INSN_SIZE {
-        reject(format!("jumped out of code to #{insn_ptr:?}"))?;
+        return Err(VerifierError::JumpedOutOfCode { insn_ptr });
     }
 
     Ok(())

@@ -17,20 +17,24 @@
 // These are unit tests for the eBPF “verifier”.
 
 extern crate rbpf;
+#[macro_use]
+mod common;
 
 use rbpf::assembler::assemble;
 use rbpf::ebpf;
+use rbpf::{Error, VerifierError};
 
 #[test]
-#[should_panic(expected = "[Verifier] Error: unsupported argument for LE/BE (insn #0)")]
 fn test_verifier_err_endian_size() {
     let prog = &[
         0xdc, 0x01, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, // be3 r1 (invalid size)
         0xb7, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // mov r1, 0
         0x95, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // exit
     ];
-    let vm = rbpf::EbpfVmNoData::new(Some(prog)).unwrap();
-    vm.execute_program().unwrap();
+    assert_err!(
+        rbpf::EbpfVmNoData::new(Some(prog)),
+        Error::Verifier(VerifierError::InvalidEndianSize { insn_ptr: 0 })
+    );
 }
 
 // As in the Linux kernel, the verifier rejects legacy packet loads using reserved fields: 64-bit
@@ -52,13 +56,15 @@ fn test_verifier_err_ld_abs_ind_reserved_fields() {
             [0x95, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00], // exit
         ]
         .concat();
-        let err = match rbpf::EbpfVmNoData::new(Some(&prog)) {
-            Ok(_) => panic!("{insn:02x?}: program accepted"),
-            Err(e) => format!("{e:?}"),
-        };
+        let err = rbpf::EbpfVmNoData::new(Some(&prog)).err();
         assert!(
-            err.contains("[Verifier] Error: BPF_LD_[ABS|IND] uses reserved fields (insn #1)"),
-            "{insn:02x?}: {err}"
+            matches!(
+                err,
+                Some(Error::Verifier(VerifierError::LdAbsIndReservedFields {
+                    insn_ptr: 1
+                }))
+            ),
+            "{insn:02x?}: {err:?}"
         );
     }
 }
@@ -83,18 +89,18 @@ fn test_verifier_ld_abs_ind() {
 
 // Note: uBPF has test-err-incomplete-lddw2, which is the same
 #[test]
-#[should_panic(expected = "[Verifier] Error: incomplete LD_DW instruction (insn #0)")]
 fn test_verifier_err_incomplete_lddw() {
     let prog = &[
         0x18, 0x00, 0x00, 0x00, 0x88, 0x77, 0x66, 0x55, // lddw r0, 0x55667788
         0x95, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // (lddw, upper 32 bits) exit
     ];
-    let vm = rbpf::EbpfVmNoData::new(Some(prog)).unwrap();
-    vm.execute_program().unwrap();
+    assert_err!(
+        rbpf::EbpfVmNoData::new(Some(prog)),
+        Error::Verifier(VerifierError::IncompleteLdDw { insn_ptr: 0 })
+    );
 }
 
 #[test]
-#[should_panic(expected = "[Verifier] Error: infinite loop")]
 fn test_verifier_err_infinite_loop() {
     let prog = assemble(
         "
@@ -103,12 +109,13 @@ fn test_verifier_err_infinite_loop() {
         ",
     )
     .unwrap();
-    let vm = rbpf::EbpfVmNoData::new(Some(&prog)).unwrap();
-    vm.execute_program().unwrap();
+    assert_err!(
+        rbpf::EbpfVmNoData::new(Some(&prog)),
+        Error::Verifier(VerifierError::InfiniteLoop { insn_ptr: 0 })
+    );
 }
 
 #[test]
-#[should_panic(expected = "[Verifier] Error: invalid destination register (insn #0)")]
 fn test_verifier_err_invalid_reg_dst() {
     let prog = assemble(
         "
@@ -117,12 +124,13 @@ fn test_verifier_err_invalid_reg_dst() {
         ",
     )
     .unwrap();
-    let vm = rbpf::EbpfVmNoData::new(Some(&prog)).unwrap();
-    vm.execute_program().unwrap();
+    assert_err!(
+        rbpf::EbpfVmNoData::new(Some(&prog)),
+        Error::Verifier(VerifierError::InvalidDstRegister { insn_ptr: 0 })
+    );
 }
 
 #[test]
-#[should_panic(expected = "[Verifier] Error: invalid source register (insn #0)")]
 fn test_verifier_err_invalid_reg_src() {
     let prog = assemble(
         "
@@ -131,12 +139,13 @@ fn test_verifier_err_invalid_reg_src() {
         ",
     )
     .unwrap();
-    let vm = rbpf::EbpfVmNoData::new(Some(&prog)).unwrap();
-    vm.execute_program().unwrap();
+    assert_err!(
+        rbpf::EbpfVmNoData::new(Some(&prog)),
+        Error::Verifier(VerifierError::InvalidSrcRegister { insn_ptr: 0 })
+    );
 }
 
 #[test]
-#[should_panic(expected = "[Verifier] Error: jump to middle of LD_DW at #2 (insn #0)")]
 fn test_verifier_err_jmp_lddw() {
     let prog = assemble(
         "
@@ -146,12 +155,16 @@ fn test_verifier_err_jmp_lddw() {
         ",
     )
     .unwrap();
-    let vm = rbpf::EbpfVmNoData::new(Some(&prog)).unwrap();
-    vm.execute_program().unwrap();
+    assert_err!(
+        rbpf::EbpfVmNoData::new(Some(&prog)),
+        Error::Verifier(VerifierError::JumpToMiddleOfLdDw {
+            target: 2,
+            insn_ptr: 0
+        })
+    );
 }
 
 #[test]
-#[should_panic(expected = "[Verifier] Error: jump out of code to #3 (insn #0)")]
 fn test_verifier_err_jmp_out() {
     let prog = assemble(
         "
@@ -160,20 +173,26 @@ fn test_verifier_err_jmp_out() {
         ",
     )
     .unwrap();
-    let vm = rbpf::EbpfVmNoData::new(Some(&prog)).unwrap();
-    vm.execute_program().unwrap();
+    assert_err!(
+        rbpf::EbpfVmNoData::new(Some(&prog)),
+        Error::Verifier(VerifierError::JumpOutOfCode {
+            target: 3,
+            insn_ptr: 0
+        })
+    );
 }
 
 #[test]
-#[should_panic(expected = "[Verifier] Error: program does not end with EXIT or JA instruction")]
 fn test_verifier_err_no_exit() {
     let prog = assemble(
         "
         mov32 r0, 0",
     )
     .unwrap();
-    let vm = rbpf::EbpfVmNoData::new(Some(&prog)).unwrap();
-    vm.execute_program().unwrap();
+    assert_err!(
+        rbpf::EbpfVmNoData::new(Some(&prog)),
+        Error::Verifier(VerifierError::MissingExit)
+    );
 }
 
 #[test]
@@ -190,7 +209,6 @@ fn test_verifier_err_no_exit_backward_jump() {
 }
 
 #[test]
-#[should_panic(expected = "[Verifier] Error: eBPF program length limited to 1000000, here 1000001")]
 fn test_verifier_err_too_many_instructions() {
     // uBPF uses 65637 instructions, because it sets its limit at 65636.
     // We use the classic 4096 limit from kernel, so no need to produce as many instructions.
@@ -203,23 +221,31 @@ fn test_verifier_err_too_many_instructions() {
         .collect::<Vec<u8>>();
     prog.append(&mut vec![0x95, 0, 0, 0, 0, 0, 0, 0]);
 
-    let vm = rbpf::EbpfVmNoData::new(Some(&prog)).unwrap();
-    vm.execute_program().unwrap();
+    assert_err!(
+        rbpf::EbpfVmNoData::new(Some(&prog)),
+        Error::Verifier(VerifierError::ProgTooLong {
+            max: 1_000_000,
+            len: 1_000_001
+        })
+    );
 }
 
 #[test]
-#[should_panic(expected = "[Verifier] Error: unknown eBPF opcode 0x6 (insn #0)")]
 fn test_verifier_err_unknown_opcode() {
     let prog = &[
         0x06, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // unsupported opcode 0x06
         0x95, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // exit
     ];
-    let vm = rbpf::EbpfVmNoData::new(Some(prog)).unwrap();
-    vm.execute_program().unwrap();
+    assert_err!(
+        rbpf::EbpfVmNoData::new(Some(prog)),
+        Error::Verifier(VerifierError::UnknownOpcode {
+            opcode: 0x06,
+            insn_ptr: 0
+        })
+    );
 }
 
 #[test]
-#[should_panic(expected = "[Verifier] Error: cannot write into register r10 (insn #0)")]
 fn test_verifier_err_write_r10() {
     let prog = assemble(
         "
@@ -228,29 +254,36 @@ fn test_verifier_err_write_r10() {
         ",
     )
     .unwrap();
-    let vm = rbpf::EbpfVmNoData::new(Some(&prog)).unwrap();
-    vm.execute_program().unwrap();
+    assert_err!(
+        rbpf::EbpfVmNoData::new(Some(&prog)),
+        Error::Verifier(VerifierError::WriteToR10 { insn_ptr: 0 })
+    );
 }
 
 #[test]
-#[should_panic(expected = "[Verifier] Error: call out of code to #2 (insn #0)")]
 fn test_verifier_err_funcall_over_the_end() {
     let prog = &[
         0x85, 0x10, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, // callx 1
         0x95, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // exit
     ];
-    let vm = rbpf::EbpfVmNoData::new(Some(prog)).unwrap();
-    vm.execute_program().unwrap();
+    assert_err!(
+        rbpf::EbpfVmNoData::new(Some(prog)),
+        Error::Verifier(VerifierError::CallOutOfCode {
+            target: 2,
+            insn_ptr: 0
+        })
+    );
 }
 
 #[test]
-#[should_panic(expected = "[Verifier] Error: atomic operations other than legacy XADD are not supported (insn #0)")]
 fn test_verifier_err_atomic_fetch_add() {
     // ST_W_XADD with imm = EBPF_ALU_OP_ADD | FETCH (newer atomic, not legacy XADD).
     let prog = &[
         0xc3, 0x21, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, // stxxaddw [r1+0], r2, with fetch
         0x95, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // exit
     ];
-    let vm = rbpf::EbpfVmNoData::new(Some(prog)).unwrap();
-    vm.execute_program().unwrap();
+    assert_err!(
+        rbpf::EbpfVmNoData::new(Some(prog)),
+        Error::Verifier(VerifierError::UnsupportedAtomic { insn_ptr: 0 })
+    );
 }

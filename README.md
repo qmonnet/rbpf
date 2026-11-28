@@ -185,7 +185,7 @@ verifier attached to the VM. The verifying function of the VM can be changed at
 any moment.
 
 ```rust,ignore
-pub type Verifier = fn(prog: &[u8]) -> Result<(), Error>;
+pub type Verifier = fn(prog: &[u8]) -> Result<(), VerifierError>;
 
 pub fn set_verifier(&mut self,
                     verifier: Verifier) -> Result<(), Error>

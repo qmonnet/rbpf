@@ -17,10 +17,13 @@
 // These are unit tests for the eBPF interpreter.
 
 extern crate rbpf;
+#[macro_use]
 mod common;
 
 use common::{TCP_SACK_ASM, TCP_SACK_MATCH, TCP_SACK_NOMATCH};
+use rbpf::Error;
 use rbpf::assembler::assemble;
+use rbpf::error::{AccessType, InterpreterError};
 use rbpf::helpers;
 
 #[test]
@@ -527,7 +530,6 @@ fn test_vm_early_exit() {
 //}
 
 #[test]
-#[should_panic(expected = "Error: unknown helper function (id: 0x3f)")]
 fn test_vm_err_call_unreg() {
     let prog = assemble(
         "
@@ -542,7 +544,10 @@ fn test_vm_err_call_unreg() {
     )
     .unwrap();
     let vm = rbpf::EbpfVmNoData::new(Some(&prog)).unwrap();
-    vm.execute_program().unwrap();
+    assert_err!(
+        vm.execute_program(),
+        Error::Interpreter(InterpreterError::UnknownHelper { id: 0x3f })
+    );
 }
 
 #[test]
@@ -692,7 +697,6 @@ fn test_vm_mod_by_zero_reg() {
 }
 
 #[test]
-#[should_panic(expected = "Error: out of bounds memory store (insn #0)")]
 fn test_vm_err_stack_out_of_bound() {
     let prog = assemble(
         "
@@ -702,7 +706,14 @@ fn test_vm_err_stack_out_of_bound() {
     )
     .unwrap();
     let vm = rbpf::EbpfVmNoData::new(Some(&prog)).unwrap();
-    vm.execute_program().unwrap();
+    assert_err!(
+        vm.execute_program(),
+        Error::Interpreter(InterpreterError::OutOfBoundsAccess {
+            access_type: AccessType::Store,
+            insn_ptr: 0,
+            ..
+        })
+    );
 }
 
 #[test]
@@ -2493,9 +2504,8 @@ fn test_vm_stdw() {
 
 // If this case is not handled properly in check_mem(), then we may overflow when adding the
 // context address and the offset, and make the thread panic with "attempt to add with overflow".
-// Check that we panic with the expected out-of-bounds error.
+// Check that we get the expected out-of-bounds error.
 #[test]
-#[should_panic(expected = "Error: out of bounds memory store (insn #0)")]
 fn test_vm_stdw_add_overflow() {
     let prog = assemble(
         "
@@ -2511,7 +2521,14 @@ fn test_vm_stdw_add_overflow() {
         0xff, 0xff, 0xcc, 0xdd
     ];
     let mut vm = rbpf::EbpfVmFixedMbuff::new(Some(&prog), 0x00, 0x10).unwrap();
-    _ = vm.execute_program(mem).unwrap();
+    assert_err!(
+        vm.execute_program(mem),
+        Error::Interpreter(InterpreterError::OutOfBoundsAccess {
+            access_type: AccessType::Store,
+            insn_ptr: 0,
+            ..
+        })
+    );
 }
 
 #[test]

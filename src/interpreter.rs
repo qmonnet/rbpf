@@ -7,6 +7,7 @@
 
 use crate::ebpf;
 use crate::ebpf::MAX_CALL_DEPTH;
+use crate::error::{AccessType, InterpreterError, MemoryRegion};
 use crate::lib::*;
 use crate::stack::{StackFrame, StackUsage};
 use core::ops::Range;
@@ -41,17 +42,26 @@ impl MemRegion {
     }
 }
 
+impl From<MemRegion> for MemoryRegion {
+    fn from(region: MemRegion) -> Self {
+        MemoryRegion {
+            start: region.start,
+            len: region.len,
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn check_mem(
     addr: u64,
     len: usize,
-    access_type: &str,
+    access_type: AccessType,
     insn_ptr: usize,
     mbuff: MemRegion,
     mem: MemRegion,
     stack: MemRegion,
     allowed_memory: &HashSet<Range<u64>>,
-) -> Result<(), Error> {
+) -> Result<(), InterpreterError> {
     if let Some(addr_end) = addr.checked_add(len as u64) {
         if mbuff.contains(addr, addr_end) {
             return Ok(());
@@ -73,19 +83,15 @@ fn check_mem(
         }
     }
 
-    Err(Error::other(format!(
-        "Error: out of bounds memory {} (insn #{:?}), addr {:#x}, size {:?}\nmbuff: {:#x}/{:#x}, mem: {:#x}/{:#x}, stack: {:#x}/{:#x}",
+    Err(InterpreterError::OutOfBoundsAccess {
         access_type,
         insn_ptr,
         addr,
         len,
-        mbuff.start,
-        mbuff.len,
-        mem.start,
-        mem.len,
-        stack.start,
-        stack.len
-    )))
+        mbuff: mbuff.into(),
+        mem: mem.into(),
+        stack: stack.into(),
+    })
 }
 
 pub fn execute_program(
@@ -101,9 +107,7 @@ pub fn execute_program(
 
     let (prog, stack_usage) = match prog_ {
         Some(prog) => (prog, stack_usage.unwrap()),
-        None => Err(Error::other(
-            "Error: No program set, call prog_set() to load one",
-        ))?,
+        None => Err(Error::NoProgram)?,
     };
     let mut stack_buf = vec![0u8; ebpf::STACK_SIZE];
     let mut stacks = [StackFrame::new(); MAX_CALL_DEPTH];
@@ -136,7 +140,7 @@ pub fn execute_program(
         check_mem(
             addr,
             len,
-            "load",
+            AccessType::Load,
             insn_ptr,
             mbuff,
             mem,
@@ -148,7 +152,7 @@ pub fn execute_program(
         check_mem(
             addr,
             len,
-            "store",
+            AccessType::Store,
             insn_ptr,
             mbuff,
             mem,
@@ -315,12 +319,12 @@ pub fn execute_program(
                     let a = x as *const AtomicU32;
                     let _prev = (*a).fetch_add(add, Ordering::Relaxed);
                 } else {
-                    Err(Error::other(format!(
-                        "Error: unaligned atomic XADD (ST_W_XADD) (insn #{}), addr {:#x}, required alignment {}",
-                        insn_ptr - 1,
-                        x as u64,
-                        core::mem::align_of::<u32>()
-                    )))?;
+                    Err(InterpreterError::UnalignedAtomic {
+                        insn_name: "ST_W_XADD",
+                        insn_ptr: insn_ptr - 1,
+                        addr: x as u64,
+                        alignment: core::mem::align_of::<u32>(),
+                    })?;
                 }
             },
             #[cfg(target_has_atomic = "64")]
@@ -337,19 +341,18 @@ pub fn execute_program(
                     let a = x as *const AtomicU64;
                     let _prev = (*a).fetch_add(add, Ordering::Relaxed);
                 } else {
-                    Err(Error::other(format!(
-                        "Error: unaligned atomic XADD (ST_DW_XADD) (insn #{}), addr {:#x}, required alignment {}",
-                        insn_ptr - 1,
-                        x as u64,
-                        core::mem::align_of::<u64>()
-                    )))?;
+                    Err(InterpreterError::UnalignedAtomic {
+                        insn_name: "ST_DW_XADD",
+                        insn_ptr: insn_ptr - 1,
+                        addr: x as u64,
+                        alignment: core::mem::align_of::<u64>(),
+                    })?;
                 }
             },
             #[cfg(not(target_has_atomic = "64"))]
-            ebpf::ST_DW_XADD => Err(Error::other(format!(
-                "Error: atomic XADD (ST_DW_XADD) requires 64-bit atomics on this target (insn #{})",
-                insn_ptr - 1
-            )))?,
+            ebpf::ST_DW_XADD => Err(InterpreterError::Atomic64Unsupported {
+                insn_ptr: insn_ptr - 1,
+            })?,
 
             // BPF_ALU class
             ebpf::ADD32_IMM  => reg[_dst] = (reg[_dst] as i32).wrapping_add(insn.imm)         as u32 as u64,
@@ -495,22 +498,13 @@ pub fn execute_program(
                         if let Some(function) = helpers.get(&(insn.imm as u32)) {
                             reg[0] = function(reg[1], reg[2], reg[3], reg[4], reg[5]);
                         } else {
-                            Err(Error::other(
-                                format!(
-                                    "Error: unknown helper function (id: {:#x})",
-                                    insn.imm as u32
-                                )
-                            ))?;
+                            Err(InterpreterError::UnknownHelper { id: insn.imm as u32 })?;
                         }
                     }
                     // eBPF-to-eBPF call
                     1 => {
                         if stack_frame_idx >= MAX_CALL_DEPTH {
-                            Err(Error::other(
-                                format!(
-                                    "Error: too many nested calls (max: {MAX_CALL_DEPTH})"
-                                )
-                            ))?;
+                            Err(InterpreterError::CallDepthExceeded { max: MAX_CALL_DEPTH })?;
                         }
                         stacks[stack_frame_idx].save_registers(&reg[6..=9]);
                         stacks[stack_frame_idx].save_return_address(insn_ptr);
@@ -522,16 +516,14 @@ pub fn execute_program(
                         insn_ptr = (insn_ptr as isize + insn.imm as isize) as usize;
                     }
                     _ => {
-                        Err(Error::other(
-                            format!("Error: unsupported call type #{} (insn #{})",
-                                _src,
-                                insn_ptr-1
-                            )
-                        ))?;
+                        Err(InterpreterError::UnsupportedCallType {
+                            src: insn.src,
+                            insn_ptr: insn_ptr - 1,
+                        })?;
                     }
                 }
             }
-            ebpf::TAIL_CALL  => Err(Error::other(format!("Error: TAIL_CALL is not supported (insn #{})", insn_ptr - 1)))?,
+            ebpf::TAIL_CALL  => Err(InterpreterError::TailCallUnsupported { insn_ptr: insn_ptr - 1 })?,
             ebpf::EXIT       => {
                 if stack_frame_idx > 0 {
                     stack_frame_idx -= 1;
@@ -543,13 +535,12 @@ pub fn execute_program(
                 }
             }
 
-            _                => Err(Error::other(format!(
-                "Error: unknown eBPF opcode {:#x} (insn #{})", insn.opc, insn_ptr - 1
-            )))?,
+            _                => Err(InterpreterError::UnknownOpcode {
+                opcode: insn.opc,
+                insn_ptr: insn_ptr - 1,
+            })?,
         };
     }
 
-    Err(Error::other(
-        "Error: program fell off the end without reaching an EXIT instruction",
-    ))
+    Err(InterpreterError::FellOffEnd.into())
 }

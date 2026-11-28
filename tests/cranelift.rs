@@ -3,9 +3,11 @@
 #![cfg(feature = "cranelift")]
 
 extern crate rbpf;
+#[macro_use]
 mod common;
 
-use rbpf::{assembler::assemble, helpers};
+use rbpf::error::CraneliftError;
+use rbpf::{Error, assembler::assemble, helpers};
 
 use crate::common::{TCP_SACK_ASM, TCP_SACK_MATCH, TCP_SACK_NOMATCH};
 
@@ -298,7 +300,6 @@ fn test_cranelift_call_result_in_r0() {
     assert_eq!(vm.execute_program_cranelift().unwrap(), 0x31);
 }
 #[test]
-#[should_panic(expected = "[CRANELIFT] Error: unknown helper function (id: 0x3f)")]
 fn test_cranelift_err_call_unreg() {
     let prog = assemble(
         "
@@ -313,15 +314,15 @@ fn test_cranelift_err_call_unreg() {
     )
     .unwrap();
     let mut vm = rbpf::EbpfVmNoData::new(Some(&prog)).unwrap();
-    vm.cranelift_compile().unwrap();
+    assert_err!(
+        vm.cranelift_compile(),
+        Error::Cranelift(CraneliftError::UnknownHelper { id: 0x3f })
+    );
 }
 
 // Local calls (eBPF-to-eBPF) are not supported, and must not be compiled as helper calls, even if
 // a helper with an id equal to the call offset is registered.
 #[test]
-#[should_panic(
-    expected = "[CRANELIFT] Error: eBPF-to-eBPF calls are not supported by the Cranelift backend (insn #0)"
-)]
 fn test_cranelift_err_local_call() {
     let prog = assemble(
         "
@@ -335,13 +336,15 @@ fn test_cranelift_err_local_call() {
     let mut vm = rbpf::EbpfVmNoData::new(Some(&prog)).unwrap();
     vm.register_helper(1, helpers::gather_bytes).unwrap();
     assert_eq!(vm.execute_program().unwrap(), 9);
-    vm.cranelift_compile().unwrap();
+    assert_err!(
+        vm.cranelift_compile(),
+        Error::Cranelift(CraneliftError::LocalCallUnsupported { insn_ptr: 0 })
+    );
 }
 
 // With a custom verifier, programs may run past their last instruction. Cranelift cannot compile
 // them, and must return an error rather than panic.
 #[test]
-#[should_panic(expected = "[CRANELIFT] Error: cannot define function")]
 fn test_cranelift_err_fall_off_end() {
     let prog = assemble(
         "
@@ -354,7 +357,10 @@ fn test_cranelift_err_fall_off_end() {
     let mut vm = rbpf::EbpfVmNoData::new(None).unwrap();
     vm.set_verifier(|_| Ok(())).unwrap();
     vm.set_program(&prog).unwrap();
-    vm.cranelift_compile().unwrap();
+    assert_err!(
+        vm.cranelift_compile(),
+        Error::Cranelift(CraneliftError::DefineFunction(_))
+    );
 }
 
 #[test]
