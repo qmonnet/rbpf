@@ -11,6 +11,7 @@ use crate::asm_parser::Operand::{Integer, Memory, Nil, Register};
 use crate::asm_parser::{Instruction, Operand, parse};
 use crate::ebpf;
 use crate::ebpf::Insn;
+use crate::error::{AssemblerError, EncodeError};
 use crate::lib::*;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -147,18 +148,18 @@ fn make_instruction_map() -> HashMap<String, (InstructionType, u8)> {
     result
 }
 
-fn insn(opc: u8, dst: i64, src: i64, off: i64, imm: i64) -> Result<Insn, String> {
+fn insn(opc: u8, dst: i64, src: i64, off: i64, imm: i64) -> Result<Insn, EncodeError> {
     if !(0..16).contains(&dst) {
-        return Err(format!("Invalid destination register {dst}"));
+        return Err(EncodeError::InvalidDstRegister(dst));
     }
     if !(0..16).contains(&src) {
-        return Err(format!("Invalid source register {src}"));
+        return Err(EncodeError::InvalidSrcRegister(src));
     }
     if !(-32768..32768).contains(&off) {
-        return Err(format!("Invalid offset {off}"));
+        return Err(EncodeError::InvalidOffset(off));
     }
     if !(-2147483648..2147483648).contains(&imm) {
-        return Err(format!("Invalid immediate {imm}"));
+        return Err(EncodeError::InvalidImmediate(imm));
     }
     Ok(Insn {
         opc,
@@ -170,17 +171,17 @@ fn insn(opc: u8, dst: i64, src: i64, off: i64, imm: i64) -> Result<Insn, String>
 }
 
 // TODO Use slice patterns when available and remove this function.
-fn operands_tuple(operands: &[Operand]) -> Result<(Operand, Operand, Operand), String> {
+fn operands_tuple(operands: &[Operand]) -> Result<(Operand, Operand, Operand), EncodeError> {
     match operands.len() {
         0 => Ok((Nil, Nil, Nil)),
         1 => Ok((operands[0], Nil, Nil)),
         2 => Ok((operands[0], operands[1], Nil)),
         3 => Ok((operands[0], operands[1], operands[2])),
-        _ => Err("Too many operands".to_string()),
+        _ => Err(EncodeError::TooManyOperands),
     }
 }
 
-fn encode(inst_type: InstructionType, opc: u8, operands: &[Operand]) -> Result<Insn, String> {
+fn encode(inst_type: InstructionType, opc: u8, operands: &[Operand]) -> Result<Insn, EncodeError> {
     let (a, b, c) = (operands_tuple(operands))?;
     match (inst_type, a, b, c) {
         (AluBinary, Register(dst), Register(src), Nil) => insn(opc | ebpf::BPF_X, dst, src, 0, 0),
@@ -203,21 +204,24 @@ fn encode(inst_type: InstructionType, opc: u8, operands: &[Operand]) -> Result<I
         (Callx, Integer(imm), Nil, Nil) => insn(opc, 0, 1, 0, imm),
         (Endian(size), Register(dst), Nil, Nil) => insn(opc, dst, 0, 0, size),
         (LoadImm, Register(dst), Integer(imm), Nil) => insn(opc, dst, 0, 0, (imm << 32) >> 32),
-        _ => Err(format!("Unexpected operands: {operands:?}")),
+        _ => Err(EncodeError::UnexpectedOperands(format!("{operands:?}"))),
     }
 }
 
-fn assemble_internal(parsed: &[Instruction]) -> Result<Vec<Insn>, String> {
+fn assemble_internal(parsed: &[Instruction]) -> Result<Vec<Insn>, AssemblerError> {
     let instruction_map = make_instruction_map();
     let mut result: Vec<Insn> = vec![];
     for instruction in parsed {
         let name = instruction.name.as_str();
         match instruction_map.get(name) {
             Some(&(inst_type, opc)) => {
-                match encode(inst_type, opc, &instruction.operands) {
-                    Ok(insn) => result.push(insn),
-                    Err(msg) => return Err(format!("Failed to encode {name}: {msg}")),
-                }
+                let encoded = encode(inst_type, opc, &instruction.operands).map_err(|source| {
+                    AssemblerError::Encode {
+                        name: name.to_string(),
+                        source,
+                    }
+                })?;
+                result.push(encoded);
                 // Special case for lddw.
                 if let LoadImm = inst_type
                     && let Integer(imm) = instruction.operands[1]
@@ -225,7 +229,7 @@ fn assemble_internal(parsed: &[Instruction]) -> Result<Vec<Insn>, String> {
                     result.push(insn(0, 0, 0, 0, imm >> 32).unwrap());
                 }
             }
-            None => return Err(format!("Invalid instruction {name:?}")),
+            None => return Err(AssemblerError::InvalidInstruction(name.to_string())),
         }
     }
     Ok(result)
@@ -263,7 +267,7 @@ fn assemble_internal(parsed: &[Instruction]) -> Result<Vec<Insn>, String> {
 ///     0x87, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
 ///     0x95, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00])
 /// ```
-pub fn assemble(src: &str) -> Result<Vec<u8>, String> {
+pub fn assemble(src: &str) -> Result<Vec<u8>, AssemblerError> {
     let parsed = (parse(src))?;
     let insns = (assemble_internal(&parsed))?;
     let mut result: Vec<u8> = vec![];

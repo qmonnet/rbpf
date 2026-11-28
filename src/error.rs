@@ -6,6 +6,8 @@
 //! from a specific component (verifier, interpreter, JIT compiler, Cranelift backend) are wrapped
 //! into a dedicated variant holding a more specific error type, so that callers can match on the
 //! precise reason for the failure.
+//!
+//! The assembler, independent from the virtual machines, returns an [`AssemblerError`].
 
 use crate::lib::*;
 use core::fmt;
@@ -34,6 +36,10 @@ pub enum Error {
     #[cfg(feature = "cranelift")]
     #[error("[CRANELIFT] Error: {0}")]
     Cranelift(#[from] CraneliftError),
+
+    /// The assembler failed to translate the program.
+    #[error(transparent)]
+    Assembler(#[from] AssemblerError),
 
     /// No program has been loaded into the VM.
     #[error("Error: No program set, call prog_set() to load one")]
@@ -67,6 +73,58 @@ pub enum Error {
         /// Offset of the pointer to the end of packet data.
         data_end_offset: usize,
     },
+}
+
+/// Error returned by the assembler.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[non_exhaustive]
+pub enum AssemblerError {
+    /// The source code could not be parsed. The message contains the position of the error.
+    #[error("{0}")]
+    Parse(String),
+
+    /// Unknown instruction mnemonic.
+    #[error("Invalid instruction {0:?}")]
+    InvalidInstruction(String),
+
+    /// The operands of an instruction could not be encoded.
+    #[error("Failed to encode {name}: {source}")]
+    Encode {
+        /// Mnemonic of the instruction.
+        name: String,
+        /// Reason for the failure.
+        #[source]
+        source: EncodeError,
+    },
+}
+
+/// Error returned by the assembler when encoding an instruction.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[non_exhaustive]
+pub enum EncodeError {
+    /// Invalid destination register.
+    #[error("Invalid destination register {0}")]
+    InvalidDstRegister(i64),
+
+    /// Invalid source register.
+    #[error("Invalid source register {0}")]
+    InvalidSrcRegister(i64),
+
+    /// Offset not fitting in 16 bits.
+    #[error("Invalid offset {0}")]
+    InvalidOffset(i64),
+
+    /// Immediate not fitting in 32 bits.
+    #[error("Invalid immediate {0}")]
+    InvalidImmediate(i64),
+
+    /// More than three operands.
+    #[error("Too many operands")]
+    TooManyOperands,
+
+    /// Operands not matching the instruction. Holds a description of the operands.
+    #[error("Unexpected operands: {0}")]
+    UnexpectedOperands(String),
 }
 
 /// Error returned by a verifier, when rejecting a program.
@@ -572,6 +630,14 @@ mod tests {
                 }
                 .into(),
                 "[JIT] Error: unexpected call type #2 (insn #0)",
+            ),
+            (
+                AssemblerError::Encode {
+                    name: "add".to_string(),
+                    source: EncodeError::InvalidDstRegister(16),
+                }
+                .into(),
+                "Failed to encode add: Invalid destination register 16",
             ),
             (
                 Error::NoProgram,

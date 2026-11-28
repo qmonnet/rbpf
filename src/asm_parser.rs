@@ -16,6 +16,7 @@ use combine::{
     ParseError, Parser, Stream, attempt, between, eof, many, many1, one_of, optional, sep_by,
 };
 
+use crate::error::AssemblerError;
 use crate::lib::*;
 
 /// Operand of an instruction.
@@ -112,21 +113,21 @@ where
 /// Parse a string into a list of instructions.
 ///
 /// The instructions are not validated and may have invalid names and operand types.
-pub fn parse(input: &str) -> Result<Vec<Instruction>, String> {
+pub fn parse(input: &str) -> Result<Vec<Instruction>, AssemblerError> {
     let mut with = spaces().with(many(instruction()).skip(eof()));
 
     #[cfg(feature = "std")]
     {
         match with.easy_parse(position::Stream::new(input)) {
             Ok((insts, _)) => Ok(insts),
-            Err(err) => Err(err.to_string()),
+            Err(err) => Err(AssemblerError::Parse(err.to_string())),
         }
     }
     #[cfg(not(feature = "std"))]
     {
         match with.parse(position::Stream::new(input)) {
             Ok((insts, _)) => Ok(insts),
-            Err(err) => Err(err.to_string()),
+            Err(err) => Err(AssemblerError::Parse(err.to_string())),
         }
     }
 }
@@ -135,6 +136,7 @@ pub fn parse(input: &str) -> Result<Vec<Instruction>, String> {
 mod tests {
 
     use super::{Instruction, Operand, ident, instruction, integer, operand, parse, register};
+    use crate::error::AssemblerError;
     use crate::lib::*;
     use combine::Parser;
 
@@ -605,14 +607,14 @@ mod tests {
         let expected_error;
         #[cfg(feature = "std")]
         {
-            expected_error = Err(
+            expected_error = Err(AssemblerError::Parse(
                 "Parse error at line: 1, column: 6\nUnexpected end of input\nExpected digit\n"
                     .to_string(),
-            );
+            ));
         }
         #[cfg(not(feature = "std"))]
         {
-            expected_error = Err("unexpected parse".to_string());
+            expected_error = Err(AssemblerError::Parse("unexpected parse".to_string()));
         }
         // Unexpected end of input in a register name.
         assert_eq!(parse("lsh r"), expected_error);
@@ -626,13 +628,13 @@ mod tests {
         let expected_error;
         #[cfg(feature = "std")]
         {
-            expected_error = Err(
+            expected_error = Err(AssemblerError::Parse(
                 "Parse error at line: 2, column: 1\nUnexpected `^`\nExpected letter or digit, whitespaces, `r`, `-`, `+`, `[` or end of input\n".to_string()
-            );
+            ));
         }
         #[cfg(not(feature = "std"))]
         {
-            expected_error = Err("unexpected parse".to_string());
+            expected_error = Err(AssemblerError::Parse("unexpected parse".to_string()));
         }
         // Unexpected character at end of input.
         assert_eq!(parse("exit\n^"), expected_error);

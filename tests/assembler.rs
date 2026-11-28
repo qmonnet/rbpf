@@ -7,9 +7,17 @@ mod common;
 use common::{TCP_SACK_ASM, TCP_SACK_BIN};
 use rbpf::assembler::assemble;
 use rbpf::ebpf;
+use rbpf::error::{AssemblerError, EncodeError};
 
-fn asm(src: &str) -> Result<Vec<ebpf::Insn>, String> {
+fn asm(src: &str) -> Result<Vec<ebpf::Insn>, AssemblerError> {
     Ok(ebpf::to_insn_vec(&(assemble(src))?))
+}
+
+fn encode_err(name: &str, source: EncodeError) -> Result<Vec<ebpf::Insn>, AssemblerError> {
+    Err(AssemblerError::Encode {
+        name: name.to_string(),
+        source,
+    })
 }
 
 fn insn(opc: u8, dst: u8, src: u8, off: i16, imm: i32) -> ebpf::Insn {
@@ -651,14 +659,20 @@ fn test_tcp_sack() {
 
 #[test]
 fn test_error_invalid_instruction() {
-    assert_eq!(asm("abcd"), Err("Invalid instruction \"abcd\"".to_string()));
+    assert_eq!(
+        asm("abcd"),
+        Err(AssemblerError::InvalidInstruction("abcd".to_string()))
+    );
 }
 
 #[test]
 fn test_error_unexpected_operands() {
     assert_eq!(
         asm("add 1, 2"),
-        Err("Failed to encode add: Unexpected operands: [Integer(1), Integer(2)]".to_string())
+        encode_err(
+            "add",
+            EncodeError::UnexpectedOperands("[Integer(1), Integer(2)]".to_string())
+        )
     );
 }
 
@@ -666,7 +680,7 @@ fn test_error_unexpected_operands() {
 fn test_error_too_many_operands() {
     assert_eq!(
         asm("add 1, 2, 3, 4"),
-        Err("Failed to encode add: Too many operands".to_string())
+        encode_err("add", EncodeError::TooManyOperands)
     );
 }
 
@@ -674,31 +688,31 @@ fn test_error_too_many_operands() {
 fn test_error_operands_out_of_range() {
     assert_eq!(
         asm("add r16, r2"),
-        Err("Failed to encode add: Invalid destination register 16".to_string())
+        encode_err("add", EncodeError::InvalidDstRegister(16))
     );
     assert_eq!(
         asm("add r1, r16"),
-        Err("Failed to encode add: Invalid source register 16".to_string())
+        encode_err("add", EncodeError::InvalidSrcRegister(16))
     );
     assert_eq!(
         asm("ja -32769"),
-        Err("Failed to encode ja: Invalid offset -32769".to_string())
+        encode_err("ja", EncodeError::InvalidOffset(-32769))
     );
     assert_eq!(
         asm("ja 32768"),
-        Err("Failed to encode ja: Invalid offset 32768".to_string())
+        encode_err("ja", EncodeError::InvalidOffset(32768))
     );
     assert_eq!(
         asm("add r1, 4294967296"),
-        Err("Failed to encode add: Invalid immediate 4294967296".to_string())
+        encode_err("add", EncodeError::InvalidImmediate(4294967296))
     );
     assert_eq!(
         asm("add r1, 2147483648"),
-        Err("Failed to encode add: Invalid immediate 2147483648".to_string())
+        encode_err("add", EncodeError::InvalidImmediate(2147483648))
     );
     assert_eq!(
         asm("add r1, -2147483649"),
-        Err("Failed to encode add: Invalid immediate -2147483649".to_string())
+        encode_err("add", EncodeError::InvalidImmediate(-2147483649))
     );
 }
 
@@ -706,11 +720,11 @@ fn test_error_operands_out_of_range() {
 // produce detailed error messages.
 #[test]
 fn test_error_integer_overflow() {
-    let expected = |_msg: &str| -> Result<Vec<ebpf::Insn>, String> {
+    let expected = |_msg: &str| -> Result<Vec<ebpf::Insn>, AssemblerError> {
         #[cfg(feature = "std")]
-        return Err(_msg.to_string());
+        return Err(AssemblerError::Parse(_msg.to_string()));
         #[cfg(not(feature = "std"))]
-        return Err("unexpected parse".to_string());
+        return Err(AssemblerError::Parse("unexpected parse".to_string()));
     };
     assert_eq!(
         asm("mov r0, 0x11112222333344445"),
