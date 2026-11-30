@@ -17,6 +17,8 @@ use combine::{
 };
 
 use crate::error::AssemblerError;
+#[cfg(feature = "std")]
+use crate::error::SourcePosition;
 use crate::lib::*;
 
 /// Operand of an instruction.
@@ -120,15 +122,35 @@ pub fn parse(input: &str) -> Result<Vec<Instruction>, AssemblerError> {
     {
         match with.easy_parse(position::Stream::new(input)) {
             Ok((insts, _)) => Ok(insts),
-            Err(err) => Err(AssemblerError::Parse(err.to_string())),
+            Err(err) => Err(AssemblerError::Parse {
+                position: Some(SourcePosition {
+                    line: u32::try_from(err.position.line).unwrap_or_default(),
+                    column: u32::try_from(err.position.column).unwrap_or_default(),
+                }),
+                message: EasyErrors(&err.errors).to_string().trim_end().to_string(),
+            }),
         }
     }
     #[cfg(not(feature = "std"))]
     {
         match with.parse(position::Stream::new(input)) {
             Ok((insts, _)) => Ok(insts),
-            Err(err) => Err(AssemblerError::Parse(err.to_string())),
+            Err(err) => Err(AssemblerError::Parse {
+                position: None,
+                message: err.to_string(),
+            }),
         }
+    }
+}
+
+/// Formats the list of errors from combine's easy parser, without the position of the error.
+#[cfg(feature = "std")]
+struct EasyErrors<'a, 'b>(&'a [combine::stream::easy::Error<char, &'b str>]);
+
+#[cfg(feature = "std")]
+impl core::fmt::Display for EasyErrors<'_, '_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        combine::stream::easy::Error::fmt_errors(self.0, f)
     }
 }
 
@@ -137,6 +159,8 @@ mod tests {
 
     use super::{Instruction, Operand, ident, instruction, integer, operand, parse, register};
     use crate::error::AssemblerError;
+    #[cfg(feature = "std")]
+    use crate::error::SourcePosition;
     use crate::lib::*;
     use combine::Parser;
 
@@ -607,14 +631,17 @@ mod tests {
         let expected_error;
         #[cfg(feature = "std")]
         {
-            expected_error = Err(AssemblerError::Parse(
-                "Parse error at line: 1, column: 6\nUnexpected end of input\nExpected digit\n"
-                    .to_string(),
-            ));
+            expected_error = Err(AssemblerError::Parse {
+                position: Some(SourcePosition { line: 1, column: 6 }),
+                message: "Unexpected end of input\nExpected digit".to_string(),
+            });
         }
         #[cfg(not(feature = "std"))]
         {
-            expected_error = Err(AssemblerError::Parse("unexpected parse".to_string()));
+            expected_error = Err(AssemblerError::Parse {
+                position: None,
+                message: "unexpected parse".to_string(),
+            });
         }
         // Unexpected end of input in a register name.
         assert_eq!(parse("lsh r"), expected_error);
@@ -628,13 +655,17 @@ mod tests {
         let expected_error;
         #[cfg(feature = "std")]
         {
-            expected_error = Err(AssemblerError::Parse(
-                "Parse error at line: 2, column: 1\nUnexpected `^`\nExpected letter or digit, whitespaces, `r`, `-`, `+`, `[` or end of input\n".to_string()
-            ));
+            expected_error = Err(AssemblerError::Parse {
+                position: Some(SourcePosition { line: 2, column: 1 }),
+                message: "Unexpected `^`\nExpected letter or digit, whitespaces, `r`, `-`, `+`, `[` or end of input".to_string(),
+            });
         }
         #[cfg(not(feature = "std"))]
         {
-            expected_error = Err(AssemblerError::Parse("unexpected parse".to_string()));
+            expected_error = Err(AssemblerError::Parse {
+                position: None,
+                message: "unexpected parse".to_string(),
+            });
         }
         // Unexpected character at end of input.
         assert_eq!(parse("exit\n^"), expected_error);

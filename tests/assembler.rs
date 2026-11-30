@@ -5,8 +5,10 @@ extern crate rbpf;
 mod common;
 
 use common::{TCP_SACK_ASM, TCP_SACK_BIN};
-use rbpf::assembler::assemble;
+use rbpf::assembler::{Operand, assemble};
 use rbpf::ebpf;
+#[cfg(feature = "std")]
+use rbpf::error::SourcePosition;
 use rbpf::error::{AssemblerError, EncodeError};
 
 fn asm(src: &str) -> Result<Vec<ebpf::Insn>, AssemblerError> {
@@ -671,7 +673,7 @@ fn test_error_unexpected_operands() {
         asm("add 1, 2"),
         encode_err(
             "add",
-            EncodeError::UnexpectedOperands("[Integer(1), Integer(2)]".to_string())
+            EncodeError::UnexpectedOperands(vec![Operand::Integer(1), Operand::Integer(2)])
         )
     );
 }
@@ -720,23 +722,33 @@ fn test_error_operands_out_of_range() {
 // produce detailed error messages.
 #[test]
 fn test_error_integer_overflow() {
-    let expected = |_msg: &str| -> Result<Vec<ebpf::Insn>, AssemblerError> {
-        #[cfg(feature = "std")]
-        return Err(AssemblerError::Parse(_msg.to_string()));
-        #[cfg(not(feature = "std"))]
-        return Err(AssemblerError::Parse("unexpected parse".to_string()));
-    };
+    let expected =
+        |_line: u32, _column: u32, _msg: &str| -> Result<Vec<ebpf::Insn>, AssemblerError> {
+            #[cfg(feature = "std")]
+            return Err(AssemblerError::Parse {
+                position: Some(SourcePosition {
+                    line: _line,
+                    column: _column,
+                }),
+                message: _msg.to_string(),
+            });
+            #[cfg(not(feature = "std"))]
+            return Err(AssemblerError::Parse {
+                position: None,
+                message: "unexpected parse".to_string(),
+            });
+        };
     assert_eq!(
         asm("mov r0, 0x11112222333344445"),
-        expected("Parse error at line: 1, column: 9\ninteger out of range\n")
+        expected(1, 9, "integer out of range")
     );
     assert_eq!(
         asm("mov r0, 99999999999999999999"),
-        expected("Parse error at line: 1, column: 9\ninteger out of range\n")
+        expected(1, 9, "integer out of range")
     );
     assert_eq!(
         asm("mov r99999999999999999999, 1"),
-        expected("Parse error at line: 1, column: 5\nregister number out of range\n")
+        expected(1, 5, "register number out of range")
     );
 }
 

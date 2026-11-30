@@ -79,9 +79,18 @@ pub enum Error {
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 #[non_exhaustive]
 pub enum AssemblerError {
-    /// The source code could not be parsed. The message contains the position of the error.
-    #[error("{0}")]
-    Parse(String),
+    /// The source code could not be parsed.
+    #[error(
+        "{}{message}",
+        .position.map(|pos| format!("Parse error at {pos}\n")).unwrap_or_default()
+    )]
+    Parse {
+        /// Position of the error in the source code. Only available when rbpf is built with the
+        /// `std` feature.
+        position: Option<SourcePosition>,
+        /// Description of the error: unexpected token and expected tokens.
+        message: String,
+    },
 
     /// Unknown instruction mnemonic.
     #[error("Invalid instruction {0:?}")]
@@ -96,6 +105,21 @@ pub enum AssemblerError {
         #[source]
         source: EncodeError,
     },
+}
+
+/// Position in the source code passed to the assembler.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SourcePosition {
+    /// Line number, starting at 1.
+    pub line: u32,
+    /// Column number, starting at 1.
+    pub column: u32,
+}
+
+impl fmt::Display for SourcePosition {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "line: {}, column: {}", self.line, self.column)
+    }
 }
 
 /// Error returned by the assembler when encoding an instruction.
@@ -122,9 +146,9 @@ pub enum EncodeError {
     #[error("Too many operands")]
     TooManyOperands,
 
-    /// Operands not matching the instruction. Holds a description of the operands.
-    #[error("Unexpected operands: {0}")]
-    UnexpectedOperands(String),
+    /// Operands not matching the instruction.
+    #[error("Unexpected operands: {0:?}")]
+    UnexpectedOperands(Vec<crate::assembler::Operand>),
 }
 
 /// Error returned by a verifier, when rejecting a program.
@@ -638,6 +662,33 @@ mod tests {
                 }
                 .into(),
                 "Failed to encode add: Invalid destination register 16",
+            ),
+            (
+                AssemblerError::Parse {
+                    position: Some(SourcePosition { line: 1, column: 6 }),
+                    message: "Unexpected end of input\nExpected digit".to_string(),
+                }
+                .into(),
+                "Parse error at line: 1, column: 6\nUnexpected end of input\nExpected digit",
+            ),
+            (
+                AssemblerError::Parse {
+                    position: None,
+                    message: "unexpected parse".to_string(),
+                }
+                .into(),
+                "unexpected parse",
+            ),
+            (
+                AssemblerError::Encode {
+                    name: "add".to_string(),
+                    source: EncodeError::UnexpectedOperands(vec![
+                        crate::assembler::Operand::Integer(1),
+                        crate::assembler::Operand::Register(2),
+                    ]),
+                }
+                .into(),
+                "Failed to encode add: Unexpected operands: [Integer(1), Register(2)]",
             ),
             (
                 Error::NoProgram,
