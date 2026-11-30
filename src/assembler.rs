@@ -7,8 +7,9 @@ use self::InstructionType::{
     AluBinary, AluUnary, Call, Callx, Endian, JumpConditional, JumpUnconditional, LoadAbs, LoadImm,
     LoadInd, LoadReg, NoOperand, StoreImm, StoreReg,
 };
+pub use crate::asm_parser::Operand;
 use crate::asm_parser::Operand::{Integer, Memory, Nil, Register};
-use crate::asm_parser::{Instruction, Operand, parse};
+use crate::asm_parser::{Instruction, parse};
 use crate::ebpf;
 use crate::ebpf::Insn;
 use crate::error::{AssemblerError, EncodeError};
@@ -204,7 +205,7 @@ fn encode(inst_type: InstructionType, opc: u8, operands: &[Operand]) -> Result<I
         (Callx, Integer(imm), Nil, Nil) => insn(opc, 0, 1, 0, imm),
         (Endian(size), Register(dst), Nil, Nil) => insn(opc, dst, 0, 0, size),
         (LoadImm, Register(dst), Integer(imm), Nil) => insn(opc, dst, 0, 0, (imm << 32) >> 32),
-        _ => Err(EncodeError::UnexpectedOperands(format!("{operands:?}"))),
+        _ => Err(EncodeError::UnexpectedOperands(operands.to_vec())),
     }
 }
 
