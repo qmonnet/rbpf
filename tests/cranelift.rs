@@ -316,7 +316,10 @@ fn test_cranelift_err_call_unreg() {
     let mut vm = rbpf::EbpfVmNoData::new(Some(&prog)).unwrap();
     assert_err!(
         vm.cranelift_compile(),
-        Error::Cranelift(CraneliftError::UnknownHelper { id: 0x3f })
+        Error::Cranelift(CraneliftError::UnknownHelper {
+            id: 0x3f,
+            insn_ptr: 5
+        })
     );
 }
 

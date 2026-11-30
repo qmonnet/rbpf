@@ -1034,7 +1034,7 @@ impl JitCompiler {
                                 self.emit_mov(mem, R9, RCX);
                                 self.emit_call(mem, *helper as usize);
                             } else {
-                                Err(JitError::UnknownHelper { id: insn.imm as u32 })?;
+                                Err(JitError::UnknownHelper { id: insn.imm as u32, insn_ptr })?;
                             };
                         }
                         0x1 => {

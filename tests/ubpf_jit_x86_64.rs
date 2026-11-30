@@ -697,7 +697,10 @@ fn test_jit_err_call_unreg() {
     vm.set_jit_exec_memory(&mut exec_mem).unwrap();
     assert_err!(
         vm.jit_compile(),
-        Error::Jit(JitError::UnknownHelper { id: 0x3f })
+        Error::Jit(JitError::UnknownHelper {
+            id: 0x3f,
+            insn_ptr: 5
+        })
     );
 }
 

@@ -498,13 +498,19 @@ pub fn execute_program(
                         if let Some(function) = helpers.get(&(insn.imm as u32)) {
                             reg[0] = function(reg[1], reg[2], reg[3], reg[4], reg[5]);
                         } else {
-                            Err(InterpreterError::UnknownHelper { id: insn.imm as u32 })?;
+                            Err(InterpreterError::UnknownHelper {
+                                id: insn.imm as u32,
+                                insn_ptr: insn_ptr - 1,
+                            })?;
                         }
                     }
                     // eBPF-to-eBPF call
                     1 => {
                         if stack_frame_idx >= MAX_CALL_DEPTH {
-                            Err(InterpreterError::CallDepthExceeded { max: MAX_CALL_DEPTH })?;
+                            Err(InterpreterError::CallDepthExceeded {
+                                max: MAX_CALL_DEPTH,
+                                insn_ptr: insn_ptr - 1,
+                            })?;
                         }
                         stacks[stack_frame_idx].save_registers(&reg[6..=9]);
                         stacks[stack_frame_idx].save_return_address(insn_ptr);

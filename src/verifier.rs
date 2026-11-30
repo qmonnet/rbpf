@@ -25,6 +25,7 @@ fn check_prog_len(prog: &[u8]) -> Result<(), VerifierError> {
     if !prog.len().is_multiple_of(ebpf::INSN_SIZE) {
         return Err(VerifierError::InvalidProgLen {
             insn_size: ebpf::INSN_SIZE,
+            len: prog.len(),
         });
     }
     if prog.len() > ebpf::PROG_MAX_SIZE {
