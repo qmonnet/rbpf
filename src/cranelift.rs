@@ -931,6 +931,7 @@ impl CraneliftCompiler {
                         .copied()
                         .ok_or(CraneliftError::UnknownHelper {
                             id: insn.imm as u32,
+                            insn_ptr,
                         })?;
 
                     let arg0 = bcx.use_var(self.registers[1]);
@@ -1227,9 +1228,10 @@ impl CraneliftCompiler {
         insn_ptr: usize,
         insn: &Insn,
     ) -> Result<(), Error> {
-        let target_pc: u32 = (insn_ptr as isize + insn.off as isize + 1)
+        let target = insn_ptr as isize + insn.off as isize + 1;
+        let target_pc: u32 = target
             .try_into()
-            .map_err(|_| CraneliftError::JumpOutOfCode { insn_ptr })?;
+            .map_err(|_| CraneliftError::JumpOutOfCode { target, insn_ptr })?;
         let insn_ptr = insn_ptr as u32;
         let next_pc: u32 = insn_ptr + 1;
 

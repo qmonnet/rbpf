@@ -159,10 +159,12 @@ pub enum EncodeError {
 #[non_exhaustive]
 pub enum VerifierError {
     /// The program length is not a multiple of the instruction size.
-    #[error("eBPF program length must be a multiple of {insn_size:?} octets")]
+    #[error("eBPF program length must be a multiple of {insn_size:?} octets, here {len:?}")]
     InvalidProgLen {
         /// Size of an eBPF instruction, in bytes.
         insn_size: usize,
+        /// Length of the program, in bytes.
+        len: usize,
     },
 
     /// The program contains too many instructions.
@@ -424,17 +426,21 @@ pub enum InterpreterError {
     },
 
     /// Call to a helper function that has not been registered.
-    #[error("unknown helper function (id: {id:#x})")]
+    #[error("unknown helper function (id: {id:#x}) (insn #{insn_ptr})")]
     UnknownHelper {
         /// Identifier of the helper function.
         id: u32,
+        /// Index of the faulty instruction.
+        insn_ptr: usize,
     },
 
     /// Too many nested eBPF-to-eBPF calls.
-    #[error("too many nested calls (max: {max})")]
+    #[error("too many nested calls (max: {max}) (insn #{insn_ptr})")]
     CallDepthExceeded {
         /// Maximum call depth.
         max: usize,
+        /// Index of the faulty instruction.
+        insn_ptr: usize,
     },
 
     /// Unsupported call type (source register value of a CALL instruction).
@@ -479,10 +485,12 @@ pub enum JitError {
     },
 
     /// Call to a helper function that has not been registered.
-    #[error("unknown helper function (id: {id:#x})")]
+    #[error("unknown helper function (id: {id:#x}) (insn #{insn_ptr:?})")]
     UnknownHelper {
         /// Identifier of the helper function.
         id: u32,
+        /// Index of the faulty instruction.
+        insn_ptr: usize,
     },
 
     /// Unsupported call type (source register value of a CALL instruction).
@@ -566,10 +574,12 @@ pub enum CraneliftError {
     },
 
     /// Call to a helper function that has not been registered.
-    #[error("unknown helper function (id: {id:#x})")]
+    #[error("unknown helper function (id: {id:#x}) (insn #{insn_ptr})")]
     UnknownHelper {
         /// Identifier of the helper function.
         id: u32,
+        /// Index of the faulty instruction.
+        insn_ptr: usize,
     },
 
     /// Tail calls are not supported.
@@ -589,8 +599,10 @@ pub enum CraneliftError {
     },
 
     /// Jump to a target outside of the program.
-    #[error("jump out of code (insn #{insn_ptr})")]
+    #[error("jump out of code to #{target} (insn #{insn_ptr})")]
     JumpOutOfCode {
+        /// Index of the jump target.
+        target: isize,
         /// Index of the faulty instruction.
         insn_ptr: usize,
     },
@@ -644,8 +656,12 @@ mod tests {
                  mbuff: 0x0/0x0, mem: 0x2000/0x10, stack: 0x3000/0x200",
             ),
             (
-                InterpreterError::UnknownHelper { id: 0x3f }.into(),
-                "Error: unknown helper function (id: 0x3f)",
+                InterpreterError::UnknownHelper {
+                    id: 0x3f,
+                    insn_ptr: 2,
+                }
+                .into(),
+                "Error: unknown helper function (id: 0x3f) (insn #2)",
             ),
             (
                 JitError::UnsupportedCallType {

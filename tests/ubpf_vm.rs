@@ -546,7 +546,10 @@ fn test_vm_err_call_unreg() {
     let vm = rbpf::EbpfVmNoData::new(Some(&prog)).unwrap();
     assert_err!(
         vm.execute_program(),
-        Error::Interpreter(InterpreterError::UnknownHelper { id: 0x3f })
+        Error::Interpreter(InterpreterError::UnknownHelper {
+            id: 0x3f,
+            insn_ptr: 5
+        })
     );
 }
 

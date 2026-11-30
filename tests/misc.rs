@@ -1086,6 +1086,23 @@ fn test_vm_bpf_to_bpf_call_backward() {
     );
 }
 
+// Unbounded recursion fails when reaching the maximum call depth.
+#[test]
+fn test_vm_err_bpf_to_bpf_call_depth() {
+    let prog = assemble(
+        "
+        callx -1
+        exit
+        ",
+    )
+    .unwrap();
+    let vm = rbpf::EbpfVmNoData::new(Some(&prog)).unwrap();
+    assert_err!(
+        vm.execute_program(),
+        Error::Interpreter(InterpreterError::CallDepthExceeded { insn_ptr: 0, .. })
+    );
+}
+
 // A conditional jump may fall through: it cannot be the last instruction.
 #[test]
 fn test_verifier_err_no_exit_conditional_jump() {
