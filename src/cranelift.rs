@@ -23,6 +23,9 @@ use crate::lib::*;
 
 use crate::error::{CraneliftError, Error};
 
+/// Trap code for misaligned atomic operations.
+const TRAP_UNALIGNED_ATOMIC: TrapCode = TrapCode::unwrap_user(1);
+
 pub type JittedFunction = extern "C" fn(
     *mut u8, // mem_ptr
     usize,   // mem_len
@@ -1018,6 +1021,9 @@ impl CraneliftCompiler {
     }
 
     /// Legacy eBPF XADD: `*(ty *)(base + off) += val` (non-fetch).
+    ///
+    /// Like out-of-bounds accesses, misaligned atomic operations trap. The (simple) verifier can
+    /// only assume alignment and check accesses for r10, so we check the others at runtime.
     fn reg_atomic_add(
         &mut self,
         bcx: &mut FunctionBuilder,
@@ -1030,6 +1036,8 @@ impl CraneliftCompiler {
         let flags = MemFlagsData::new().with_endianness(Endianness::Little);
         let off = bcx.ins().iconst(self.isa.pointer_type(), offset as i64);
         let addr = bcx.ins().iadd(base, off);
+        let misalignment = bcx.ins().band_imm_u(addr, ty.bytes() as i64 - 1);
+        bcx.ins().trapnz(misalignment, TRAP_UNALIGNED_ATOMIC);
         let _old = bcx.ins().atomic_rmw(ty, flags, AtomicRmwOp::Add, addr, val);
     }
 
