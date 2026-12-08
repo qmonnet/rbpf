@@ -113,6 +113,25 @@ fn check_alu_reserved(insn: &ebpf::Insn, insn_ptr: usize) -> Result<(), Verifier
     Ok(())
 }
 
+fn check_xadd(insn: &ebpf::Insn, size: usize, insn_ptr: usize) -> Result<(), VerifierError> {
+    // Same opcode as BPF atomic stores; legacy XADD uses imm == 0.
+    if insn.imm != 0 {
+        return Err(VerifierError::UnsupportedAtomic { insn_ptr });
+    }
+
+    // Reject misaligned atomic operations. Without register tracking, we can only
+    // tell for accesses through r10: it is read-only and always 8-byte aligned, so the alignment
+    // of the access only depends on the offset. Other misaligned accesses are caught at runtime.
+    if insn.dst == 10 && insn.off % size as i16 != 0 {
+        return Err(VerifierError::UnalignedStackAtomic {
+            insn_ptr,
+            off: insn.off,
+            alignment: size,
+        });
+    }
+    Ok(())
+}
+
 fn check_registers(insn: &ebpf::Insn, store: bool, insn_ptr: usize) -> Result<(), VerifierError> {
     if insn.src > 10 {
         return Err(VerifierError::InvalidSrcRegister { insn_ptr });
@@ -176,16 +195,11 @@ pub fn check(prog: &[u8]) -> Result<(), VerifierError> {
             ebpf::ST_W_REG   => store = true,
             ebpf::ST_DW_REG  => store = true,
             ebpf::ST_W_XADD  => {
-                // Same opcode as BPF atomic stores; legacy XADD uses imm == 0.
-                if insn.imm != 0 {
-                    return Err(VerifierError::UnsupportedAtomic { insn_ptr });
-                }
+                check_xadd(&insn, 4, insn_ptr)?;
                 store = true;
             },
             ebpf::ST_DW_XADD => {
-                if insn.imm != 0 {
-                    return Err(VerifierError::UnsupportedAtomic { insn_ptr });
-                }
+                check_xadd(&insn, 8, insn_ptr)?;
                 store = true;
             },
 

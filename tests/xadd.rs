@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: (Apache-2.0 OR MIT)
 extern crate rbpf;
 
+use rbpf::assembler::assemble;
 use rbpf::ebpf::{self, Insn};
+use rbpf::{Error, VerifierError};
 
 #[cfg(all(not(windows), not(feature = "std")))]
 mod exec_memory;
@@ -123,4 +125,43 @@ fn test_jit_xadd_w_dw() {
         assert_eq!(vm.execute_program_jit(&mut mem.0).unwrap(), 17);
     }
     assert_eq!(u32::from_le_bytes(mem.0[..4].try_into().unwrap()), 15);
+}
+
+// Atomic operations must be naturally aligned. Without register tracking, the verifier can only
+// check accesses through r10, which is always 8-byte aligned.
+#[test]
+fn test_verifier_err_unaligned_stack_xadd() {
+    for (asm, off, alignment) in [
+        ("stxxaddw [r10-6], r1", -6, 4),
+        ("stxxaddw [r10-1], r1", -1, 4),
+        ("stxxadddw [r10-4], r1", -4, 8),
+        ("stxxadddw [r10-12], r1", -12, 8),
+    ] {
+        let prog = assemble(&format!("mov r1, 1\n{asm}\nexit")).unwrap();
+        match rbpf::EbpfVmNoData::new(Some(&prog)) {
+            Err(Error::Verifier(VerifierError::UnalignedStackAtomic {
+                insn_ptr: 1,
+                off: o,
+                alignment: a,
+            })) => assert_eq!((o, a), (off, alignment), "{asm}"),
+            Err(e) => panic!("{asm}: unexpected error: {e:?}"),
+            Ok(_) => panic!("{asm}: unexpectedly accepted"),
+        }
+    }
+}
+
+#[test]
+fn test_verifier_aligned_stack_xadd() {
+    for asm in [
+        "stxxaddw [r10-4], r1",
+        "stxxaddw [r10-8], r1",
+        "stxxadddw [r10-8], r1",
+        "stxxadddw [r10-16], r1",
+        // Not through r10: the verifier cannot tell, alignment is checked at runtime.
+        "stxxaddw [r2+1], r1",
+        "stxxadddw [r2+4], r1",
+    ] {
+        let prog = assemble(&format!("mov r1, 1\n{asm}\nexit")).unwrap();
+        assert!(rbpf::EbpfVmNoData::new(Some(&prog)).is_ok(), "{asm}");
+    }
 }

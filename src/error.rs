@@ -265,6 +265,19 @@ pub enum VerifierError {
         insn_ptr: usize,
     },
 
+    /// Atomic operation on the stack, at an offset from r10 that is not naturally aligned.
+    #[error(
+        "misaligned atomic operation on the stack: offset {off} from r10, required alignment {alignment} (insn #{insn_ptr:?})"
+    )]
+    UnalignedStackAtomic {
+        /// Index of the faulty instruction.
+        insn_ptr: usize,
+        /// Offset from r10.
+        off: i16,
+        /// Required alignment, in bytes.
+        alignment: usize,
+    },
+
     /// Instruction using reserved fields.
     #[error("{insn_name} uses reserved fields (insn #{insn_ptr:?})")]
     ReservedFields {
