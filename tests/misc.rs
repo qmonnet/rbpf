@@ -1390,6 +1390,29 @@ fn test_stack_overflow() {
     );
 }
 
+// Stack frame sizes returned by the stack usage calculator are rounded up to a multiple of 8, so
+// that r10 stays aligned in local functions, and atomic operations on the stack at offsets
+// multiple of their size from r10 are naturally aligned.
+#[test]
+fn test_stack_usage_rounded_up_for_alignment() {
+    let test_code = assemble(
+        "
+        mov64 r1, 5
+        callx 0x1
+        exit
+        stdw [r10-8], 10
+        stxxadddw [r10-8], r1
+        ldxdw r0, [r10-8]
+        exit
+        ",
+    )
+    .unwrap();
+    let mut vm = rbpf::EbpfVmNoData::new(Some(&test_code)).unwrap();
+    vm.set_stack_usage_calculator(|_, _, _| 12, Box::new(()))
+        .unwrap();
+    assert_eq!(vm.execute_program().unwrap(), 15);
+}
+
 thread_local! {
     static STACK_USAGE_PCS: core::cell::RefCell<Vec<usize>> = const { core::cell::RefCell::new(Vec::new()) };
 }

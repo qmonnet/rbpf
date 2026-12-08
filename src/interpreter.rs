@@ -109,7 +109,12 @@ pub fn execute_program(
         Some(prog) => (prog, stack_usage.unwrap()),
         None => Err(Error::NoProgram)?,
     };
-    let mut stack_buf = vec![0u8; ebpf::STACK_SIZE];
+    // Align the stack on 8 bytes, so that the alignment of an address on the stack only depends on
+    // its offset from r10, and not on the allocator. Atomic operations require natural alignment.
+    #[repr(C, align(8))]
+    struct AlignedStack([u8; ebpf::STACK_SIZE]);
+    let mut stack_storage = Box::new(AlignedStack([0u8; ebpf::STACK_SIZE]));
+    let stack_buf = &mut stack_storage.0;
     let mut stacks = [StackFrame::new(); MAX_CALL_DEPTH];
     let mut stack_frame_idx = 0;
 
@@ -118,7 +123,7 @@ pub fn execute_program(
     // through the slices past this point (we only keep their address ranges).
     let mbuff = MemRegion::from_mut_slice(mbuff);
     let mem = MemRegion::from_mut_slice(mem);
-    let stack = MemRegion::from_mut_slice(&mut stack_buf);
+    let stack = MemRegion::from_mut_slice(stack_buf);
 
     // R1 points to beginning of memory area, R10 to stack
     let mut reg: [u64; 11] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, stack.start + stack.len];
@@ -517,7 +522,7 @@ pub fn execute_program(
                         // Why we don't need to check the stack usage here?
                         // When the stack is exhausted, if there are instructions in the new function
                         // that read or write to the stack, check_mem_load or check_mem_store will return an error.
-                        reg[10] -= stacks[stack_frame_idx].get_stack_usage().stack_usage() as u64;
+                        reg[10] -= stacks[stack_frame_idx].get_stack_usage().stack_usage();
                         stack_frame_idx += 1;
                         insn_ptr = (insn_ptr as isize + insn.imm as isize) as usize;
                     }
@@ -535,7 +540,7 @@ pub fn execute_program(
                     stack_frame_idx -= 1;
                     reg[6..=9].copy_from_slice(&stacks[stack_frame_idx].get_registers());
                     insn_ptr = stacks[stack_frame_idx].get_return_address();
-                    reg[10] += stacks[stack_frame_idx].get_stack_usage().stack_usage() as u64;
+                    reg[10] += stacks[stack_frame_idx].get_stack_usage().stack_usage();
                 } else {
                     return Ok(reg[0]);
                 }

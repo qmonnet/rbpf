@@ -198,11 +198,12 @@ impl CraneliftCompiler {
             self.helper_func_refs.insert(*k, func_ref);
         }
 
-        // Register the stack
+        // Register the stack. Align it on 8 bytes (alignment shift of 3), so that the alignment of
+        // an address on the stack only depends on its offset from r10.
         let ss = bcx.create_sized_stack_slot(StackSlotData::new(
             StackSlotKind::ExplicitSlot,
             STACK_SIZE as u32,
-            0,
+            3,
         ));
         let addr_ty = self.isa.pointer_type();
         let stack_addr = bcx.ins().stack_addr(addr_ty, ss, STACK_SIZE as i32);

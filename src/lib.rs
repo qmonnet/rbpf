@@ -296,8 +296,9 @@ impl<'a> EbpfVmMbuff<'a> {
     }
 
     /// Set a new stack usage calculator function. The function should return the stack usage
-    /// of the program in bytes. If a program has been loaded to the VM already, the calculator
-    /// is immediately run.
+    /// of the program in bytes. The value is rounded up to a multiple of 8 bytes, to keep the
+    /// stack pointer (r10) aligned in all stack frames. If a program has been loaded to the VM
+    /// already, the calculator is immediately run.
     ///
     /// # Examples
     ///
@@ -913,8 +914,9 @@ impl<'a> EbpfVmFixedMbuff<'a> {
     }
 
     /// Set a new stack usage calculator function. The function should return the stack usage
-    /// of the program in bytes. If a program has been loaded to the VM already, the calculator
-    /// is immediately run.
+    /// of the program in bytes. The value is rounded up to a multiple of 8 bytes, to keep the
+    /// stack pointer (r10) aligned in all stack frames. If a program has been loaded to the VM
+    /// already, the calculator is immediately run.
     ///
     /// # Examples
     ///
@@ -1469,8 +1471,9 @@ impl<'a> EbpfVmRaw<'a> {
     }
 
     /// Set a new stack usage calculator function. The function should return the stack usage
-    /// of the program in bytes. If a program has been loaded to the VM already, the calculator
-    /// is immediately run.
+    /// of the program in bytes. The value is rounded up to a multiple of 8 bytes, to keep the
+    /// stack pointer (r10) aligned in all stack frames. If a program has been loaded to the VM
+    /// already, the calculator is immediately run.
     ///
     /// # Examples
     ///
@@ -1923,8 +1926,9 @@ impl<'a> EbpfVmNoData<'a> {
     }
 
     /// Set a new stack usage calculator function. The function should return the stack usage
-    /// of the program in bytes. If a program has been loaded to the VM already, the calculator
-    /// is immediately run.
+    /// of the program in bytes. The value is rounded up to a multiple of 8 bytes, to keep the
+    /// stack pointer (r10) aligned in all stack frames. If a program has been loaded to the VM
+    /// already, the calculator is immediately run.
     ///
     /// # Examples
     ///
