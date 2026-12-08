@@ -61,11 +61,14 @@ pub enum StackUsageType {
 }
 
 impl StackUsageType {
-    pub fn stack_usage(&self) -> u16 {
-        match self {
+    /// Size of the stack frame, in bytes, rounded up to a multiple of 8, so we're sure to keep r10
+    /// aligned in all frames.
+    pub fn stack_usage(&self) -> u64 {
+        let size = match self {
             StackUsageType::Default => LOCAL_FUNCTION_STACK_SIZE,
             StackUsageType::Custom(size) => *size,
-        }
+        };
+        (size as u64).next_multiple_of(8)
     }
 }
 
