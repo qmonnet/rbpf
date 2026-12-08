@@ -726,7 +726,7 @@ impl JitCompiler {
                     self.emit_store(mem, OperandSize::S64, src, dst, insn.off as i32),
                 ebpf::ST_W_XADD  => {
                     // Semantics: *(u32 *)(dst + off) += (u32)src
-                    // JIT assumes effective address is naturally aligned.
+                    // No runtime alignment check: x86 supports misaligned accesses.
                     self.emit1(mem, 0xf0); // lock prefix
                     self.emit_basic_rex(mem, 0, src, dst);
                     self.emit1(mem, 0x01); // add r/m32, r32
@@ -734,7 +734,7 @@ impl JitCompiler {
                 }
                 ebpf::ST_DW_XADD => {
                     // Semantics: *(u64 *)(dst + off) += src
-                    // JIT assumes effective address is naturally aligned.
+                    // No runtime alignment check: x86 supports misaligned accesses.
                     self.emit1(mem, 0xf0); // lock prefix
                     self.emit_basic_rex(mem, 1, src, dst);
                     self.emit1(mem, 0x01); // add r/m64, r64

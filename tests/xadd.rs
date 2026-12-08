@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: (Apache-2.0 OR MIT)
+
 extern crate rbpf;
 
 use rbpf::assembler::assemble;
@@ -14,6 +15,13 @@ use exec_memory::alloc_exec_memory;
 /// guarantee, and atomic operations on unaligned addresses are rejected by the interpreter.
 #[repr(C, align(8))]
 struct Aligned<const N: usize>([u8; N]);
+
+/// Memory buffer aligned on a 64-byte cache line. Misaligned atomic operations crossing a cache
+/// line are split locks on x86: the kernel may log a warning and slow the process down, or kill it
+/// with SIGBUS if split lock detection is set to fatal.
+#[cfg(all(target_has_atomic = "64", target_arch = "x86_64", not(windows)))]
+#[repr(C, align(64))]
+struct CacheLineAligned<const N: usize>([u8; N]);
 
 #[test]
 fn test_interpreter_xadd_w() {
@@ -164,4 +172,58 @@ fn test_verifier_aligned_stack_xadd() {
         let prog = assemble(&format!("mov r1, 1\n{asm}\nexit")).unwrap();
         assert!(rbpf::EbpfVmNoData::new(Some(&prog)).is_ok(), "{asm}");
     }
+}
+
+#[test]
+fn test_interpreter_xadd_unaligned_stack_via_copy() {
+    // The verifier rejects misaligned atomic operations through r10, but not through a copy of
+    // r10: the access is caught at runtime.
+    let insns = [
+        Insn { opc: ebpf::MOV64_REG, dst: 1, src: 10, off: 0,  imm: 0 },
+        Insn { opc: ebpf::MOV64_IMM, dst: 2, src: 0,  off: 0,  imm: 1 },
+        Insn { opc: ebpf::ST_W_XADD, dst: 1, src: 2,  off: -6, imm: 0 },
+        Insn { opc: ebpf::EXIT,      dst: 0, src: 0,  off: 0,  imm: 0 },
+    ];
+    let prog = insns.iter().flat_map(|i| i.to_array()).collect::<Vec<u8>>();
+
+    let mut mem = Aligned([0u8; 8]);
+    let vm = rbpf::EbpfVmRaw::new(Some(&prog)).unwrap();
+    let result = vm.execute_program(&mut mem.0);
+    assert!(result.is_err());
+    #[cfg(feature = "std")]
+    assert!(result.unwrap_err().to_string().contains("unaligned atomic XADD"));
+}
+
+#[cfg(all(target_has_atomic = "64", target_arch = "x86_64", not(windows)))]
+#[test]
+fn test_jit_xadd_unaligned_performed() {
+    // Known limitation: the x86_64 JIT has no runtime alignment check, and performs misaligned
+    // atomic operations that the verifier cannot detect (x86 supports them). The interpreter
+    // returns an error instead.
+    let insns = [
+        Insn { opc: ebpf::MOV32_IMM,  dst: 2, src: 0, off: 0, imm: 5 },
+        Insn { opc: ebpf::ST_W_XADD,  dst: 1, src: 2, off: 1, imm: 0 },
+        Insn { opc: ebpf::MOV64_IMM,  dst: 2, src: 0, off: 0, imm: 7 },
+        Insn { opc: ebpf::ST_DW_XADD, dst: 1, src: 2, off: 12, imm: 0 },
+        Insn { opc: ebpf::MOV32_IMM,  dst: 0, src: 0, off: 0, imm: 0 },
+        Insn { opc: ebpf::EXIT,       dst: 0, src: 0, off: 0, imm: 0 },
+    ];
+    let prog = insns.iter().flat_map(|i| i.to_array()).collect::<Vec<u8>>();
+
+    // Keep both misaligned accesses within a single cache line, to avoid split locks.
+    let mut mem = CacheLineAligned([0u8; 32]);
+    mem.0[1..5].copy_from_slice(&10u32.to_le_bytes());
+    mem.0[12..20].copy_from_slice(&10u64.to_le_bytes());
+
+    let mut vm = rbpf::EbpfVmRaw::new(Some(&prog)).unwrap();
+    #[cfg(all(not(windows), not(feature = "std")))]
+    let mut exec_mem = alloc_exec_memory();
+    #[cfg(all(not(windows), not(feature = "std")))]
+    vm.set_jit_exec_memory(&mut exec_mem).unwrap();
+    vm.jit_compile().unwrap();
+    unsafe {
+        assert_eq!(vm.execute_program_jit(&mut mem.0).unwrap(), 0);
+    }
+    assert_eq!(u32::from_le_bytes(mem.0[1..5].try_into().unwrap()), 15);
+    assert_eq!(u64::from_le_bytes(mem.0[12..20].try_into().unwrap()), 17);
 }

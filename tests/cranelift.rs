@@ -11,6 +11,11 @@ use rbpf::{Error, assembler::assemble, helpers};
 
 use crate::common::{TCP_SACK_ASM, TCP_SACK_MATCH, TCP_SACK_NOMATCH};
 
+/// Memory buffer aligned for 64-bit atomic operations. Plain byte arrays have no alignment
+/// guarantee, and misaligned atomic operations trap.
+#[repr(C, align(8))]
+struct Aligned<const N: usize>([u8; N]);
+
 macro_rules! test_cranelift {
     ($name:ident, $prog:expr, $expected:expr) => {
         #[test]
@@ -2656,12 +2661,12 @@ fn test_cranelift_xadd_w() {
     ];
     let prog: Vec<u8> = insns.iter().flat_map(|i| i.to_array()).collect();
 
-    let mut mem = [0u8; 8];
-    mem[..4].copy_from_slice(&10u32.to_le_bytes());
+    let mut mem = Aligned([0u8; 8]);
+    mem.0[..4].copy_from_slice(&10u32.to_le_bytes());
 
     let mut vm = rbpf::EbpfVmRaw::new(Some(&prog)).unwrap();
     vm.cranelift_compile().unwrap();
-    assert_eq!(vm.execute_program_cranelift(&mut mem).unwrap(), 15);
+    assert_eq!(vm.execute_program_cranelift(&mut mem.0).unwrap(), 15);
 }
 
 #[cfg(target_has_atomic = "64")]
@@ -2677,12 +2682,31 @@ fn test_cranelift_xadd_dw() {
     ];
     let prog: Vec<u8> = insns.iter().flat_map(|i| i.to_array()).collect();
 
-    let mut mem = [0u8; 16];
-    mem[..8].copy_from_slice(&10u64.to_le_bytes());
+    let mut mem = Aligned([0u8; 16]);
+    mem.0[..8].copy_from_slice(&10u64.to_le_bytes());
 
     let mut vm = rbpf::EbpfVmRaw::new(Some(&prog)).unwrap();
     vm.cranelift_compile().unwrap();
-    assert_eq!(vm.execute_program_cranelift(&mut mem).unwrap(), 17);
+    assert_eq!(vm.execute_program_cranelift(&mut mem.0).unwrap(), 17);
+}
+
+#[test]
+#[ignore = "Misaligned atomic operations trap, but we don't yet catch the trap code and convert it into a panic"]
+fn test_cranelift_err_xadd_unaligned() {
+    use rbpf::ebpf::{self, Insn};
+
+    // *(u32 *)(r1 + 1) is not naturally aligned.
+    let insns = [
+        Insn { opc: ebpf::MOV32_IMM, dst: 2, src: 0, off: 0, imm: 5 },
+        Insn { opc: ebpf::ST_W_XADD, dst: 1, src: 2, off: 1, imm: 0 },
+        Insn { opc: ebpf::EXIT, dst: 0, src: 0, off: 0, imm: 0 },
+    ];
+    let prog: Vec<u8> = insns.iter().flat_map(|i| i.to_array()).collect();
+
+    let mut mem = Aligned([0u8; 8]);
+    let mut vm = rbpf::EbpfVmRaw::new(Some(&prog)).unwrap();
+    vm.cranelift_compile().unwrap();
+    vm.execute_program_cranelift(&mut mem.0).unwrap();
 }
 
 #[test]
