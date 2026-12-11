@@ -2,8 +2,8 @@
 // Copyright 2017 6WIND S.A. <quentin.monnet@6wind.com>
 
 extern crate elf;
-use elf::endian::AnyEndian;
 use elf::ElfBytes;
+use elf::endian::AnyEndian;
 use serde_json::json;
 use std::path::PathBuf;
 
@@ -68,7 +68,8 @@ fn main() {
 
     let prog = file
         .section_data(&classifier_section_header)
-        .expect("Failed to get .classifier section data").0;
+        .expect("Failed to get .classifier section data")
+        .0;
 
     println!("{}", to_json(prog));
 }
