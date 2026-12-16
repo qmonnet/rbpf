@@ -648,6 +648,124 @@ fn test_cranelift_jmp64_imm_sign_extended() {
     }
 }
 
+// Run `prog` (which must return 1 if the jump is taken and 0 otherwise) on the interpreter and on
+// Cranelift, and check that both return `expected`.
+fn check_jmp_taken(prog: &str, expected: u64, what: &str) {
+    let prog = assemble(prog).unwrap();
+    let interpreter = rbpf::EbpfVmNoData::new(Some(&prog)).unwrap();
+    let mut cranelift = rbpf::EbpfVmNoData::new(Some(&prog)).unwrap();
+    cranelift.cranelift_compile().unwrap();
+
+    assert_eq!(
+        interpreter.execute_program().unwrap(),
+        expected,
+        "interpreter {what}"
+    );
+    assert_eq!(
+        cranelift.execute_program_cranelift().unwrap(),
+        expected,
+        "Cranelift {what}"
+    );
+}
+
+// Operand pairs for which the comparison gives a different result on the full 64 bits than on the
+// lower 32 bits only. The last field is 1 if the 64-bit jump is taken.
+const JMP_64_VS_32_REG: [(&str, u64, u64, u64); 11] = [
+    ("jeq", 0x1_0000_0000, 0, 0),
+    ("jne", 0x1_0000_0000, 0, 1),
+    ("jgt", 0x1_0000_0000, 1, 1),
+    ("jge", 0x1_0000_0000, 1, 1),
+    ("jlt", 1, 0x1_0000_0000, 1),
+    ("jle", 1, 0x1_0000_0000, 1),
+    ("jset", 1 << 40, u64::MAX, 1),
+    ("jsgt", 1, 0x1_0000_0000, 0),
+    ("jsge", 1, 0x1_0000_0000, 0),
+    ("jslt", 0x1_0000_0000, 1, 0),
+    ("jsle", 0x1_0000_0000, 1, 0),
+];
+
+// Same, with a 32-bit immediate as the second operand.
+const JMP_64_VS_32_IMM: [(&str, u64, i32, u64); 11] = [
+    ("jeq", 0x1_0000_0000, 0, 0),
+    ("jne", 0x1_0000_0000, 0, 1),
+    ("jgt", 0x1_0000_0000, 1, 1),
+    ("jge", 0x1_0000_0000, 1, 1),
+    ("jlt", 0x1_0000_0000, 1, 0),
+    ("jle", 0x1_0000_0000, 1, 0),
+    ("jset", 1 << 40, -1, 1),
+    ("jsgt", 0x1_0000_0000, 0, 1),
+    ("jsge", 0x1_0000_0000, 1, 1),
+    ("jslt", 0x1_0000_0000, 1, 0),
+    ("jsle", 0x1_0000_0000, 1, 0),
+];
+
+// 64-bit conditional jumps must compare all 64 bits of the operands.
+#[test]
+fn test_cranelift_jmp64_compares_upper_32_bits() {
+    for (op, lhs, rhs, taken) in JMP_64_VS_32_REG {
+        let prog = format!(
+            "
+            lddw r1, {lhs:#x}
+            lddw r2, {rhs:#x}
+            mov r0, 0
+            {op} r1, r2, +1
+            exit
+            mov r0, 1
+            exit
+            "
+        );
+        check_jmp_taken(&prog, taken, &format!("{op} {lhs:#x}, {rhs:#x}"));
+    }
+
+    for (op, lhs, rhs, taken) in JMP_64_VS_32_IMM {
+        let prog = format!(
+            "
+            lddw r1, {lhs:#x}
+            mov r0, 0
+            {op} r1, {rhs}, +1
+            exit
+            mov r0, 1
+            exit
+            "
+        );
+        check_jmp_taken(&prog, taken, &format!("{op} {lhs:#x}, {rhs}"));
+    }
+}
+
+// 32-bit conditional jumps must keep ignoring the upper 32 bits of the operands: on the operands
+// above they give the opposite result of their 64-bit counterparts.
+#[test]
+fn test_cranelift_jmp32_ignores_upper_32_bits() {
+    for (op, lhs, rhs, taken) in JMP_64_VS_32_REG {
+        let prog = format!(
+            "
+            lddw r1, {lhs:#x}
+            lddw r2, {rhs:#x}
+            mov r0, 0
+            {op}32 r1, r2, +1
+            exit
+            mov r0, 1
+            exit
+            "
+        );
+        check_jmp_taken(&prog, 1 - taken, &format!("{op}32 {lhs:#x}, {rhs:#x}"));
+    }
+
+    for (op, lhs, rhs, taken) in JMP_64_VS_32_IMM {
+        let prog = format!(
+            "
+            lddw r1, {lhs:#x}
+            mov r0, 0
+            {op}32 r1, {rhs}, +1
+            exit
+            mov r0, 1
+            exit
+            "
+        );
+        check_jmp_taken(&prog, 1 - taken, &format!("{op}32 {lhs:#x}, {rhs}"));
+    }
+}
+
 test_cranelift!(
     test_cranelift_jeq_reg,
     "
