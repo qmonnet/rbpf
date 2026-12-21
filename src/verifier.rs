@@ -75,6 +75,23 @@ fn check_load_dw(prog: &[u8], insn_ptr: usize) -> Result<(), VerifierError> {
         return Err(VerifierError::IncompleteLdDw { insn_ptr });
     }
 
+    // A non-zero src field selects one of the other 64-bit immediate instructions (map or
+    // variable address loads, for example), which rbpf does not support: reject them rather than
+    // loading the raw immediate. The offset field, and all fields of the second slot except imm,
+    // are reserved.
+    let insn = ebpf::get_insn(prog, insn_ptr);
+    if insn.src != 0
+        || insn.off != 0
+        || next_insn.dst != 0
+        || next_insn.src != 0
+        || next_insn.off != 0
+    {
+        return Err(VerifierError::ReservedFields {
+            insn_name: "LD_DW_IMM",
+            insn_ptr,
+        });
+    }
+
     Ok(())
 }
 
