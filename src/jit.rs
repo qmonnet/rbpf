@@ -8,7 +8,7 @@
 #![allow(clippy::single_match)]
 
 use crate::error::JitError;
-use crate::{Error, HashMap, Vec, ebpf, vec};
+use crate::{Error, HashMap, StackUsage, Vec, ebpf, vec};
 use core::fmt::Error as FormatterError;
 use core::fmt::Formatter;
 use core::mem;
@@ -25,16 +25,22 @@ fn round_up_to_page(size: usize) -> usize {
 
 // Native stack space allocated by the prologue for the eBPF stack. The stack must be 16-byte
 // aligned when the program calls a helper function, as required by the System V ABI. This holds
-// because the return address of the host's call, the six registers pushed by the prologue, and
-// the return address of the call to the program body take 64 bytes in total, and STACK_SIZE is a
-// multiple of 16.
+// because the return address of the host's call, six saved registers, two frame metadata words,
+// and the return address of the call to the program body take 80 bytes in total, and STACK_SIZE
+// is a multiple of 16.
 const NATIVE_STACK_ALLOC: i32 = ebpf::STACK_SIZE as i32;
 const _: () = assert!(NATIVE_STACK_ALLOC % 16 == 0);
 
 // Special values for target_pc in struct Jump
 const TARGET_OFFSET: isize = ebpf::PROG_MAX_INSNS as isize;
 const TARGET_PC_EXIT: isize = TARGET_OFFSET + 1;
-const TARGET_PC_LD_ABS_IND_OOB: isize = TARGET_OFFSET + 2;
+const TARGET_PC_OOB: isize = TARGET_OFFSET + 2;
+
+// Each native call places two words above its return address. The stack bottom
+// stays fixed across calls, while the frame size belongs to the current function.
+const FRAME_SIZE_OFFSET: i32 = 8;
+const STACK_BOTTOM_OFFSET: i32 = 16;
+const FRAME_METADATA_SIZE: i32 = 16;
 
 #[derive(Copy, Clone)]
 enum OperandSize {
@@ -106,16 +112,17 @@ struct Jump {
     target_pc: isize,
 }
 
-#[derive(Debug)]
-struct JitCompiler {
+struct JitCompiler<'a> {
+    stack_usage: &'a StackUsage,
     pc_locs: Vec<usize>,
     special_targets: HashMap<isize, usize>,
     jumps: Vec<Jump>,
 }
 
-impl JitCompiler {
-    fn new() -> JitCompiler {
-        JitCompiler {
+impl<'a> JitCompiler<'a> {
+    fn new(stack_usage: &'a StackUsage) -> Self {
+        Self {
+            stack_usage,
             pc_locs: vec![],
             jumps: vec![],
             special_targets: HashMap::new(),
@@ -531,14 +538,14 @@ impl JitCompiler {
 
         // The offset must be non-negative.
         self.emit_alu32(mem, 0x85, R11, R11); // test r11d, r11d
-        self.emit_jcc(mem, 0x88, TARGET_PC_LD_ABS_IND_OOB); // js
+        self.emit_jcc(mem, 0x88, TARGET_PC_OOB); // js
 
         // The access must end within the packet data. The offset is less than 2^31 at this
         // point, so adding the access size cannot overflow.
         self.emit_mov(mem, R11, RCX);
         self.emit_alu64_imm32(mem, 0x81, 0, RCX, size as i32 / 8); // add rcx, size in bytes
         self.emit_cmp(mem, R12, RCX); // cmp rcx, r12 (mem_len)
-        self.emit_jcc(mem, 0x87, TARGET_PC_LD_ABS_IND_OOB); // ja
+        self.emit_jcc(mem, 0x87, TARGET_PC_OOB); // ja
 
         self.emit_alu64(mem, 0x01, R10, R11); // add r11, r10 (mem)
         self.emit_load(mem, size, R11, RAX, 0); // ld R0, [R11]
@@ -564,16 +571,22 @@ impl JitCompiler {
     }
 
     fn emit_local_call(&mut self, mem: &mut JitMemory, target_pc: isize) {
+        self.emit_mov(mem, RSP, RCX);
+        self.emit_load(mem, OperandSize::S64, RCX, R11, FRAME_SIZE_OFFSET);
+        self.emit_load(mem, OperandSize::S64, RCX, RCX, STACK_BOTTOM_OFFSET);
         self.emit_push(mem, map_register(6));
         self.emit_push(mem, map_register(7));
         self.emit_push(mem, map_register(8));
         self.emit_push(mem, map_register(9));
-        // Keep the stack 16-byte aligned for helper calls in the callee: together with the four
-        // registers above, this compensates for the return address pushed by the call.
-        self.emit_alu64_imm32(mem, 0x81, 5, RSP, 8); // sub rsp, 8
+        // Saving R10 also supplies the alignment word for the native call.
+        self.emit_push(mem, RBP);
+        self.emit_alu64(mem, 0x29, R11, RBP); // sub rbp, caller frame size
+        self.emit_push(mem, RCX); // original stack bottom
+        self.emit_push(mem, R11); // space for the callee's frame size
         self.emit1(mem, 0xe8); // 0xe8 is the opcode for a CALL
         self.emit_jump_offset(mem, target_pc);
-        self.emit_alu64_imm32(mem, 0x81, 0, RSP, 8); // add rsp, 8
+        self.emit_alu64_imm32(mem, 0x81, 0, RSP, FRAME_METADATA_SIZE);
+        self.emit_pop(mem, RBP);
         self.emit_pop(mem, map_register(9));
         self.emit_pop(mem, map_register(8));
         self.emit_pop(mem, map_register(7));
@@ -651,6 +664,9 @@ impl JitCompiler {
         // Allocate stack space
         self.emit_alu64_imm32(mem, 0x81, 5, RSP, NATIVE_STACK_ALLOC);
 
+        self.emit_push(mem, RSP); // original stack bottom
+        self.emit_push(mem, RBP); // space for the entry function's frame size
+
         // Use a call to set up a place where we can land after eBPF program's
         // final EXIT call. This will make JIT of BPF EXIT call easier in the
         // presence of calls to local functions.
@@ -668,6 +684,29 @@ impl JitCompiler {
             let insn = ebpf::get_insn(prog, insn_ptr);
 
             self.pc_locs[insn_ptr] = mem.offset;
+            // Match the interpreter even when a jump crosses a function entry.
+            if let Some(frame) = self.stack_usage.stack_usage_for_local_func(insn_ptr) {
+                self.emit_mov(mem, RSP, RCX);
+                let size = frame.stack_usage() as i32;
+                self.emit_store_imm32(mem, OperandSize::S64, RCX, FRAME_SIZE_OFFSET, size);
+            }
+
+            // A call alone can move R10 below the stack without accessing it.
+            // Check the effective address of direct R10 accesses before touching
+            // the native call frames below the eBPF stack.
+            let stack_access = match insn.opc & ebpf::BPF_CLS_MASK {
+                ebpf::BPF_LDX => insn.src == 10,
+                ebpf::BPF_ST | ebpf::BPF_STX => insn.dst == 10,
+                _ => false,
+            };
+            if stack_access {
+                self.emit_mov(mem, RSP, RCX);
+                self.emit_load(mem, OperandSize::S64, RCX, RCX, STACK_BOTTOM_OFFSET);
+                self.emit_mov(mem, RBP, R11);
+                self.emit_alu64_imm32(mem, 0x81, 0, R11, i32::from(insn.off));
+                self.emit_cmp(mem, RCX, R11);
+                self.emit_jcc(mem, 0x82, TARGET_PC_OOB); // jb
+            }
 
             let dst = map_register(insn.dst);
             let src = map_register(insn.src);
@@ -1068,7 +1107,7 @@ impl JitCompiler {
         }
 
         // Deallocate stack space
-        self.emit_alu64_imm32(mem, 0x81, 0, RSP, NATIVE_STACK_ALLOC);
+        self.emit_alu64_imm32(mem, 0x81, 0, RSP, NATIVE_STACK_ALLOC + FRAME_METADATA_SIZE);
 
         self.emit_pop(mem, R12);
         self.emit_pop(mem, R15);
@@ -1079,14 +1118,14 @@ impl JitCompiler {
 
         self.emit1(mem, 0xc3); // ret
 
-        // Out-of-bounds LD_ABS_* or LD_IND_*: as in the Linux kernel, terminate the program and
-        // return 0. We may be in a local function, so restore the stack pointer as expected by the
-        // epilogue: RBP (eBPF R10, which programs cannot modify) still points to the top of the
-        // eBPF stack.
-        self.set_anchor(mem, TARGET_PC_LD_ABS_IND_OOB);
+        // A failed bounds check must unwind all local calls. RBP now belongs to the
+        // current function, so recover the original stack bottom from the native frame.
+        self.set_anchor(mem, TARGET_PC_OOB);
+        self.emit_mov(mem, RSP, RCX);
+        self.emit_load(mem, OperandSize::S64, RCX, RCX, STACK_BOTTOM_OFFSET);
         self.emit_alu32(mem, 0x31, RAX, RAX); // xor eax, eax
-        self.emit_mov(mem, map_register(10), RSP);
-        self.emit_alu64_imm32(mem, 0x81, 5, RSP, NATIVE_STACK_ALLOC); // sub rsp, NATIVE_STACK_ALLOC
+        self.emit_mov(mem, RCX, RSP);
+        self.emit_alu64_imm32(mem, 0x81, 5, RSP, FRAME_METADATA_SIZE); // entry frame metadata
         self.emit_jmp(mem, TARGET_PC_EXIT);
 
         Ok(())
@@ -1142,13 +1181,14 @@ impl<'a> JitMemory<'a> {
     #[cfg(feature = "std")]
     pub fn new(
         prog: &[u8],
+        usage: &StackUsage,
         helpers: &HashMap<u32, ebpf::Helper>,
         use_mbuff: bool,
         update_data_ptr: bool,
     ) -> Result<JitMemory<'a>, Error> {
         // Pass 1: size-only, no writes.
         let mut counter = JitMemory::counter();
-        let mut jit = JitCompiler::new();
+        let mut jit = JitCompiler::new(usage);
         jit.jit_compile(&mut counter, prog, use_mbuff, update_data_ptr, helpers)?;
         let size = round_up_to_page(counter.offset.max(PAGE_SIZE));
 
@@ -1180,7 +1220,7 @@ impl<'a> JitMemory<'a> {
         };
 
         // Pass 2: real emission + reloc resolution.
-        let mut jit = JitCompiler::new();
+        let mut jit = JitCompiler::new(usage);
         jit.jit_compile(&mut mem, prog, use_mbuff, update_data_ptr, helpers)?;
         jit.resolve_jumps(&mut mem)?;
 
@@ -1199,13 +1239,14 @@ impl<'a> JitMemory<'a> {
     pub fn new(
         prog: &[u8],
         executable_memory: &'a mut [u8],
+        usage: &StackUsage,
         helpers: &HashMap<u32, ebpf::Helper>,
         use_mbuff: bool,
         update_data_ptr: bool,
     ) -> Result<JitMemory<'a>, Error> {
         // Pass 1: compute required size.
         let mut counter = JitMemory::counter();
-        let mut jit = JitCompiler::new();
+        let mut jit = JitCompiler::new(usage);
         jit.jit_compile(&mut counter, prog, use_mbuff, update_data_ptr, helpers)?;
         let size = round_up_to_page(counter.offset.max(PAGE_SIZE));
 
@@ -1228,7 +1269,7 @@ impl<'a> JitMemory<'a> {
         };
 
         // Pass 2: real emission + reloc resolution.
-        let mut jit = JitCompiler::new();
+        let mut jit = JitCompiler::new(usage);
         jit.jit_compile(&mut mem, prog, use_mbuff, update_data_ptr, helpers)?;
         jit.resolve_jumps(&mut mem)?;
 

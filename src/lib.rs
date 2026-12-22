@@ -298,7 +298,7 @@ impl<'a> EbpfVmMbuff<'a> {
     /// Set a new stack usage calculator function. The function should return the stack usage
     /// of the program in bytes. The value is rounded up to a multiple of 8 bytes, to keep the
     /// stack pointer (r10) aligned in all stack frames. If a program has been loaded to the VM
-    /// already, the calculator is immediately run.
+    /// already, the calculator is immediately run. Recompile any native JIT code afterwards.
     ///
     /// # Examples
     ///
@@ -330,6 +330,11 @@ impl<'a> EbpfVmMbuff<'a> {
         let mut stack_verifier = StackVerifier::new(Some(calculator), Some(data));
         if let Some(prog) = self.prog {
             self.stack_usage = Some(stack_verifier.stack_validate(prog)?);
+            // Frame sizes are embedded in the native code.
+            #[cfg(not(windows))]
+            {
+                self.jit = None;
+            }
         }
         self.stack_verifier = stack_verifier;
         Ok(())
@@ -518,9 +523,16 @@ impl<'a> EbpfVmMbuff<'a> {
             Some(prog) => prog,
             None => Err(Error::NoProgram)?,
         };
+        let usage = self.stack_usage.as_ref().ok_or(Error::NoProgram)?;
         #[cfg(feature = "std")]
         {
-            self.jit = Some(jit::JitMemory::new(prog, &self.helpers, true, false)?);
+            self.jit = Some(jit::JitMemory::new(
+                prog,
+                usage,
+                &self.helpers,
+                true,
+                false,
+            )?);
         }
         #[cfg(not(feature = "std"))]
         {
@@ -533,6 +545,7 @@ impl<'a> EbpfVmMbuff<'a> {
             self.jit = Some(jit::JitMemory::new(
                 prog,
                 exec_memory,
+                usage,
                 &self.helpers,
                 true,
                 false,
@@ -916,7 +929,7 @@ impl<'a> EbpfVmFixedMbuff<'a> {
     /// Set a new stack usage calculator function. The function should return the stack usage
     /// of the program in bytes. The value is rounded up to a multiple of 8 bytes, to keep the
     /// stack pointer (r10) aligned in all stack frames. If a program has been loaded to the VM
-    /// already, the calculator is immediately run.
+    /// already, the calculator is immediately run. Recompile any native JIT code afterwards.
     ///
     /// # Examples
     ///
@@ -1143,9 +1156,16 @@ impl<'a> EbpfVmFixedMbuff<'a> {
             Some(prog) => prog,
             None => Err(Error::NoProgram)?,
         };
+        let usage = self.parent.stack_usage.as_ref().ok_or(Error::NoProgram)?;
         #[cfg(feature = "std")]
         {
-            self.parent.jit = Some(jit::JitMemory::new(prog, &self.parent.helpers, true, true)?);
+            self.parent.jit = Some(jit::JitMemory::new(
+                prog,
+                usage,
+                &self.parent.helpers,
+                true,
+                true,
+            )?);
         }
         #[cfg(not(feature = "std"))]
         {
@@ -1158,6 +1178,7 @@ impl<'a> EbpfVmFixedMbuff<'a> {
             self.parent.jit = Some(jit::JitMemory::new(
                 prog,
                 exec_memory,
+                usage,
                 &self.parent.helpers,
                 true,
                 true,
@@ -1473,7 +1494,7 @@ impl<'a> EbpfVmRaw<'a> {
     /// Set a new stack usage calculator function. The function should return the stack usage
     /// of the program in bytes. The value is rounded up to a multiple of 8 bytes, to keep the
     /// stack pointer (r10) aligned in all stack frames. If a program has been loaded to the VM
-    /// already, the calculator is immediately run.
+    /// already, the calculator is immediately run. Recompile any native JIT code afterwards.
     ///
     /// # Examples
     ///
@@ -1661,10 +1682,12 @@ impl<'a> EbpfVmRaw<'a> {
             Some(prog) => prog,
             None => Err(Error::NoProgram)?,
         };
+        let usage = self.parent.stack_usage.as_ref().ok_or(Error::NoProgram)?;
         #[cfg(feature = "std")]
         {
             self.parent.jit = Some(jit::JitMemory::new(
                 prog,
+                usage,
                 &self.parent.helpers,
                 false,
                 false,
@@ -1681,6 +1704,7 @@ impl<'a> EbpfVmRaw<'a> {
             self.parent.jit = Some(jit::JitMemory::new(
                 prog,
                 exec_memory,
+                usage,
                 &self.parent.helpers,
                 false,
                 false,
@@ -1928,7 +1952,7 @@ impl<'a> EbpfVmNoData<'a> {
     /// Set a new stack usage calculator function. The function should return the stack usage
     /// of the program in bytes. The value is rounded up to a multiple of 8 bytes, to keep the
     /// stack pointer (r10) aligned in all stack frames. If a program has been loaded to the VM
-    /// already, the calculator is immediately run.
+    /// already, the calculator is immediately run. Recompile any native JIT code afterwards.
     ///
     /// # Examples
     ///
