@@ -1070,6 +1070,62 @@ fn test_vm_bpf_to_bpf_call() {
     );
 }
 
+#[test]
+fn test_local_frame_slots() {
+    check_vm_jit(
+        "
+        stdw [r10-8], 11
+        callx 2
+        ldxdw r0, [r10-8]
+        exit
+        stdw [r10-8], 22
+        exit
+        ",
+        11,
+    );
+}
+
+// Moving R10 past the stack bottom does not itself access memory.
+#[test]
+fn test_local_calls_without_stack_access() {
+    check_vm_jit(
+        "callx 1\nexit\ncallx 1\nexit\ncallx 1\nexit\nmov r0, 7\nexit",
+        7,
+    );
+}
+
+#[cfg(all(not(windows), not(miri)))]
+#[test]
+fn test_local_frame_sizes() {
+    let prog = assemble(
+        "
+        mov64 r1, r10
+        callx 1
+        exit
+        callx 1
+        exit
+        mov64 r0, r1
+        sub64 r0, r10
+        exit
+        ",
+    )
+    .unwrap();
+    #[cfg(not(feature = "std"))]
+    let mut exec_mem = alloc_exec_memory();
+    let mut vm = rbpf::EbpfVmNoData::new(Some(&prog)).unwrap();
+    vm.set_stack_usage_calculator(|_, pc, _| if pc == 0 { 32 } else { 64 }, Box::new(()))
+        .unwrap();
+    assert_eq!(vm.execute_program().unwrap(), 96);
+    #[cfg(not(feature = "std"))]
+    vm.set_jit_exec_memory(&mut exec_mem).unwrap();
+    vm.jit_compile().unwrap();
+    assert_eq!(unsafe { vm.execute_program_jit().unwrap() }, 96);
+
+    vm.set_stack_usage_calculator(|_, _, _| 0, Box::new(()))
+        .unwrap();
+    assert_err!(unsafe { vm.execute_program_jit() }, Error::NotJitCompiled);
+}
+
 // A local call with a negative offset must not overflow when computing its target (this used to
 // panic in debug builds).
 #[test]
