@@ -281,7 +281,7 @@ pub enum VerifierError {
     /// Instruction using reserved fields.
     #[error("{insn_name} uses reserved fields (insn #{insn_ptr:?})")]
     ReservedFields {
-        /// Name of the instruction (for example, "JA" or "EXIT").
+        /// Name of the instruction, or of its class (for example, "JA" or "ALU64").
         insn_name: &'static str,
         /// Index of the faulty instruction.
         insn_ptr: usize,
