@@ -130,6 +130,43 @@ fn check_alu_reserved(insn: &ebpf::Insn, insn_ptr: usize) -> Result<(), Verifier
     Ok(())
 }
 
+// Reject instructions with a non-zero value in a src or imm field that they do not use (RFC 9669,
+// Section 3.1). Instructions with other constraints on these fields (BPF_LD class, JA, CALL, EXIT)
+// are checked separately, and so is the offset field. Must be called with a valid opcode.
+fn check_unused_src_imm(insn: &ebpf::Insn, insn_ptr: usize) -> Result<(), VerifierError> {
+    let is_reg = insn.opc & ebpf::BPF_X != 0;
+    let (insn_name, uses_src, uses_imm) = match insn.opc & ebpf::BPF_CLS_MASK {
+        ebpf::BPF_LDX => ("LDX", true, false),
+        ebpf::BPF_ST => ("ST", false, true),
+        ebpf::BPF_STX => ("STX", true, false),
+        ebpf::BPF_ALU => match insn.opc {
+            ebpf::NEG32 => ("NEG32", false, false),
+            // The source bit selects the endianness, and imm holds the size.
+            ebpf::LE => ("LE", false, true),
+            ebpf::BE => ("BE", false, true),
+            _ => ("ALU", is_reg, !is_reg),
+        },
+        ebpf::BPF_ALU64 => match insn.opc {
+            ebpf::NEG64 => ("NEG64", false, false),
+            _ => ("ALU64", is_reg, !is_reg),
+        },
+        ebpf::BPF_JMP => match insn.opc {
+            ebpf::JA | ebpf::CALL | ebpf::EXIT => return Ok(()),
+            _ => ("JMP", is_reg, !is_reg),
+        },
+        ebpf::BPF_JMP32 => ("JMP32", is_reg, !is_reg),
+        _ => return Ok(()),
+    };
+
+    if (!uses_src && insn.src != 0) || (!uses_imm && insn.imm != 0) {
+        return Err(VerifierError::ReservedFields {
+            insn_name,
+            insn_ptr,
+        });
+    }
+    Ok(())
+}
+
 fn check_xadd(insn: &ebpf::Insn, size: usize, insn_ptr: usize) -> Result<(), VerifierError> {
     // Same opcode as BPF atomic stores; legacy XADD uses imm == 0.
     if insn.imm != 0 {
@@ -361,6 +398,7 @@ pub fn check(prog: &[u8]) -> Result<(), VerifierError> {
             },
         };
 
+        check_unused_src_imm(&insn, insn_ptr)?;
         check_registers(&insn, store, insn_ptr)?;
 
         insn_ptr += 1;

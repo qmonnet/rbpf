@@ -889,7 +889,10 @@ fn test_jit_div_reg_with_nonzero_imm() {
         0x95, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // exit
     ];
 
-    let mut vm = rbpf::EbpfVmNoData::new(Some(prog)).unwrap();
+    // The default verifier rejects non-zero unused fields, but a custom verifier may accept them.
+    let mut vm = rbpf::EbpfVmNoData::new(None).unwrap();
+    vm.set_verifier(|_| Ok(())).unwrap();
+    vm.set_program(prog).unwrap();
     #[cfg(not(feature = "std"))]
     let mut exec_mem = alloc_exec_memory();
     #[cfg(not(feature = "std"))]
@@ -911,7 +914,10 @@ fn test_jit_mod_reg_with_nonzero_imm() {
         0x95, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // exit
     ];
 
-    let mut vm = rbpf::EbpfVmNoData::new(Some(prog)).unwrap();
+    // The default verifier rejects non-zero unused fields, but a custom verifier may accept them.
+    let mut vm = rbpf::EbpfVmNoData::new(None).unwrap();
+    vm.set_verifier(|_| Ok(())).unwrap();
+    vm.set_program(prog).unwrap();
     #[cfg(not(feature = "std"))]
     let mut exec_mem = alloc_exec_memory();
     #[cfg(not(feature = "std"))]
