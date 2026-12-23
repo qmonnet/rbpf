@@ -64,10 +64,7 @@ fn main() {
                     return;
                 }
                 args.remove(0);
-                if !args.is_empty() {
-                    program_text = args[0].clone();
-                    args.remove(0);
-                }
+                program_text = args[0].clone();
             }
             _ => panic!("Unknown argument {}", args[0]),
         }
