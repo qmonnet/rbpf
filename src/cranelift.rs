@@ -246,10 +246,12 @@ impl CraneliftCompiler {
         }
 
         // Insert the *actual* initial block
-        let program_entry = bcx.create_block();
+        let program_entry = *self
+            .insn_blocks
+            .entry(0)
+            .or_insert_with(|| bcx.create_block());
         bcx.ins().jump(program_entry, &[]);
         self.filled_blocks.insert(bcx.current_block().unwrap());
-        self.insn_blocks.insert(0, program_entry);
 
         Ok(())
     }
