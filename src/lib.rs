@@ -622,7 +622,11 @@ impl<'a> EbpfVmMbuff<'a> {
         unsafe {
             match &self.jit {
                 Some(jit) => Ok(jit.get_prog()(
-                    mbuff.as_mut_ptr(),
+                    if mbuff.is_empty() {
+                        mem_ptr
+                    } else {
+                        mbuff.as_mut_ptr()
+                    },
                     mbuff.len(),
                     mem_ptr,
                     mem.len(),
