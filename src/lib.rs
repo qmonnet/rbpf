@@ -1120,13 +1120,15 @@ impl<'a> EbpfVmFixedMbuff<'a> {
                 data_end_offset: self.mbuff.data_end_offset,
             })?;
         }
-        LittleEndian::write_u64(
-            &mut self.mbuff.buffer[(self.mbuff.data_offset)..],
-            mem.as_ptr() as u64,
-        );
+        let mem_ptr = if mem.is_empty() {
+            0
+        } else {
+            mem.as_ptr() as u64
+        };
+        LittleEndian::write_u64(&mut self.mbuff.buffer[(self.mbuff.data_offset)..], mem_ptr);
         LittleEndian::write_u64(
             &mut self.mbuff.buffer[(self.mbuff.data_end_offset)..],
-            mem.as_ptr() as u64 + mem.len() as u64,
+            mem_ptr + mem.len() as u64,
         );
         self.parent.execute_program(mem, &mut self.mbuff.buffer)
     }
@@ -1361,11 +1363,11 @@ impl<'a> EbpfVmFixedMbuff<'a> {
         }
         LittleEndian::write_u64(
             &mut self.mbuff.buffer[(self.mbuff.data_offset)..],
-            mem.as_ptr() as u64,
+            mem_ptr as u64,
         );
         LittleEndian::write_u64(
             &mut self.mbuff.buffer[(self.mbuff.data_end_offset)..],
-            mem.as_ptr() as u64 + mem.len() as u64,
+            mem_ptr as u64 + mem.len() as u64,
         );
 
         match &self.parent.cranelift_prog {

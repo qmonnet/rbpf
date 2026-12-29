@@ -377,19 +377,26 @@ fn test_jit_fixed_mbuff_data_end() {
     }
 }
 
-// With a fixed metadata buffer and an empty packet, the JIT must not dereference the (null) packet
-// pointer.
+// Both packet addresses in the fixed metadata buffer must be zero for an empty packet.
 #[test]
 #[cfg(not(windows))]
 fn test_jit_fixed_mbuff_empty_packet() {
     let prog = assemble(
         "
-        mov r0, 0
+        ldxdw r0, [r1+0x40]
+        ldxdw r2, [r1+0x50]
+        or r0, r2
         exit
         ",
     )
     .unwrap();
     let mut vm = rbpf::EbpfVmFixedMbuff::new(Some(&prog), 0x40, 0x50).unwrap();
+    assert_eq!(vm.execute_program(&mut []).unwrap(), 0);
+    #[cfg(feature = "cranelift")]
+    {
+        vm.cranelift_compile().unwrap();
+        assert_eq!(vm.execute_program_cranelift(&mut []).unwrap(), 0);
+    }
     #[cfg(not(feature = "std"))]
     let mut exec_mem = alloc_exec_memory();
     #[cfg(not(feature = "std"))]
