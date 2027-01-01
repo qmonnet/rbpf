@@ -1166,6 +1166,31 @@ fn test_vm_err_bpf_to_bpf_call_depth() {
     );
 }
 
+#[test]
+#[cfg(all(not(windows), not(miri)))]
+fn test_jit_bpf_to_bpf_call_depth() {
+    const CALL_PC: usize = 2 * ebpf::MAX_CALL_DEPTH;
+    let mut calls = "callx 1\nexit\n".repeat(ebpf::MAX_CALL_DEPTH);
+    // R3 maps to RDX, which also carries the JIT's error status on return.
+    check_vm_jit(&format!("{calls}mov64 r3, 1\nmov64 r0, -1\nexit"), u64::MAX);
+
+    calls.push_str("callx 1\nexit\nmov64 r0, 7\nexit");
+    let prog = assemble(&calls).unwrap();
+    let mut vm = rbpf::EbpfVmNoData::new(Some(&prog)).unwrap();
+    #[cfg(not(feature = "std"))]
+    let mut exec_mem = alloc_exec_memory();
+    #[cfg(not(feature = "std"))]
+    vm.set_jit_exec_memory(&mut exec_mem).unwrap();
+    vm.jit_compile().unwrap();
+    assert_err!(
+        unsafe { vm.execute_program_jit() },
+        Error::Interpreter(InterpreterError::CallDepthExceeded {
+            max: ebpf::MAX_CALL_DEPTH,
+            insn_ptr: CALL_PC
+        })
+    );
+}
+
 // A conditional jump may fall through: it cannot be the last instruction.
 #[test]
 fn test_verifier_err_no_exit_conditional_jump() {

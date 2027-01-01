@@ -7,7 +7,7 @@
 
 #![allow(clippy::single_match)]
 
-use crate::error::JitError;
+use crate::error::{InterpreterError, JitError};
 use crate::{Error, HashMap, StackUsage, Vec, ebpf, vec};
 use core::fmt::Error as FormatterError;
 use core::fmt::Formatter;
@@ -15,7 +15,29 @@ use core::mem;
 use core::ops::{Index, IndexMut};
 use core::ptr;
 
-type MachineCode = unsafe fn(*mut u8, usize, *mut u8, usize, usize, usize) -> u64;
+// System V returns the program's full u64 in RAX and the error status in RDX.
+// Encode the failing call as pc + 1 so that zero always means success.
+#[repr(C)]
+pub(crate) struct MachineResult {
+    value: u64,
+    depth_error_pc_plus_one: u64,
+}
+
+impl MachineResult {
+    pub(crate) fn into_result(self) -> Result<u64, Error> {
+        match self.depth_error_pc_plus_one {
+            0 => Ok(self.value),
+            pc => Err(InterpreterError::CallDepthExceeded {
+                max: ebpf::MAX_CALL_DEPTH,
+                insn_ptr: (pc - 1) as usize,
+            }
+            .into()),
+        }
+    }
+}
+
+type MachineCode =
+    unsafe extern "C" fn(*mut u8, usize, *mut u8, usize, usize, usize) -> MachineResult;
 
 const PAGE_SIZE: usize = 4096;
 
@@ -35,12 +57,20 @@ const _: () = assert!(NATIVE_STACK_ALLOC % 16 == 0);
 const TARGET_OFFSET: isize = ebpf::PROG_MAX_INSNS as isize;
 const TARGET_PC_EXIT: isize = TARGET_OFFSET + 1;
 const TARGET_PC_OOB: isize = TARGET_OFFSET + 2;
+const TARGET_PC_UNWIND: isize = TARGET_OFFSET + 3;
+const TARGET_PC_RESTORE: isize = TARGET_OFFSET + 4;
 
 // Each native call places two words above its return address. The stack bottom
 // stays fixed across calls, while the frame size belongs to the current function.
 const FRAME_SIZE_OFFSET: i32 = 8;
 const STACK_BOTTOM_OFFSET: i32 = 16;
 const FRAME_METADATA_SIZE: i32 = 16;
+
+// Count native stack bytes below the eBPF stack bottom. The entry call pushes
+// a return address after the metadata. Each emit_local_call also saves R6-R10.
+const ENTRY_FRAME_SIZE: i32 = FRAME_METADATA_SIZE + 8;
+const LOCAL_FRAME_SIZE: i32 = 5 * 8 + ENTRY_FRAME_SIZE;
+const CALL_DEPTH_LIMIT: i32 = ENTRY_FRAME_SIZE + ebpf::MAX_CALL_DEPTH as i32 * LOCAL_FRAME_SIZE;
 
 #[derive(Copy, Clone)]
 enum OperandSize {
@@ -570,8 +600,14 @@ impl<'a> JitCompiler<'a> {
         }
     }
 
-    fn emit_local_call(&mut self, mem: &mut JitMemory, target_pc: isize) {
+    fn emit_local_call(&mut self, mem: &mut JitMemory, pc: usize, target_pc: isize) {
         self.emit_mov(mem, RSP, RCX);
+        self.emit_load(mem, OperandSize::S64, RCX, R11, STACK_BOTTOM_OFFSET);
+        self.emit_alu64(mem, 0x29, RCX, R11); // r11 = stack bottom - rsp
+        self.emit_cmp_imm32(mem, R11, CALL_DEPTH_LIMIT);
+        self.emit_load_imm(mem, R11, (pc + 1) as i64); // mov preserves the comparison flags
+        self.emit_jcc(mem, 0x83, TARGET_PC_UNWIND); // jae
+
         self.emit_load(mem, OperandSize::S64, RCX, R11, FRAME_SIZE_OFFSET);
         self.emit_load(mem, OperandSize::S64, RCX, RCX, STACK_BOTTOM_OFFSET);
         self.emit_push(mem, map_register(6));
@@ -1078,7 +1114,7 @@ impl<'a> JitCompiler<'a> {
                         }
                         0x1 => {
                             let target_pc = insn_ptr as isize + insn.imm as isize + 1;
-                            self.emit_local_call(mem, target_pc);
+                            self.emit_local_call(mem, insn_ptr, target_pc);
                         }
                         _ => {
                             Err(JitError::UnsupportedCallType { src: insn.src, insn_ptr })?;
@@ -1100,6 +1136,8 @@ impl<'a> JitCompiler<'a> {
 
         // Epilogue
         self.set_anchor(mem, TARGET_PC_EXIT);
+        self.emit_alu32(mem, 0x31, RDX, RDX); // no depth error
+        self.set_anchor(mem, TARGET_PC_RESTORE);
 
         // Move register 0 into rax
         if map_register(0) != RAX {
@@ -1118,15 +1156,18 @@ impl<'a> JitCompiler<'a> {
 
         self.emit1(mem, 0xc3); // ret
 
-        // A failed bounds check must unwind all local calls. RBP now belongs to the
-        // current function, so recover the original stack bottom from the native frame.
+        // A failed bounds check returns Ok(0).
         self.set_anchor(mem, TARGET_PC_OOB);
+        self.emit_alu32(mem, 0x31, RAX, RAX);
+        self.emit_alu32(mem, 0x31, R11, R11);
+
+        // Unwind all local calls. R11 holds zero or the failing call's pc + 1.
+        self.set_anchor(mem, TARGET_PC_UNWIND);
+        self.emit_mov(mem, R11, RDX);
         self.emit_mov(mem, RSP, RCX);
-        self.emit_load(mem, OperandSize::S64, RCX, RCX, STACK_BOTTOM_OFFSET);
-        self.emit_alu32(mem, 0x31, RAX, RAX); // xor eax, eax
-        self.emit_mov(mem, RCX, RSP);
+        self.emit_load(mem, OperandSize::S64, RCX, RSP, STACK_BOTTOM_OFFSET);
         self.emit_alu64_imm32(mem, 0x81, 5, RSP, FRAME_METADATA_SIZE); // entry frame metadata
-        self.emit_jmp(mem, TARGET_PC_EXIT);
+        self.emit_jmp(mem, TARGET_PC_RESTORE);
 
         Ok(())
     }

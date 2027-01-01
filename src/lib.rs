@@ -621,7 +621,7 @@ impl<'a> EbpfVmMbuff<'a> {
         // should be stored; this is what happens with struct EbpfVmFixedMbuff.
         unsafe {
             match &self.jit {
-                Some(jit) => Ok(jit.get_prog()(
+                Some(jit) => jit.get_prog()(
                     if mbuff.is_empty() {
                         mem_ptr
                     } else {
@@ -632,7 +632,8 @@ impl<'a> EbpfVmMbuff<'a> {
                     mem.len(),
                     0,
                     0,
-                )),
+                )
+                .into_result(),
                 None => Err(Error::NotJitCompiled),
             }
         }
@@ -1254,14 +1255,15 @@ impl<'a> EbpfVmFixedMbuff<'a> {
 
         unsafe {
             match &self.parent.jit {
-                Some(jit) => Ok(jit.get_prog()(
+                Some(jit) => jit.get_prog()(
                     self.mbuff.buffer.as_mut_ptr(),
                     self.mbuff.buffer.len(),
                     mem_ptr,
                     mem.len(),
                     self.mbuff.data_offset,
                     self.mbuff.data_end_offset,
-                )),
+                )
+                .into_result(),
                 None => Err(Error::NotJitCompiled),
             }
         }

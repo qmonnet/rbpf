@@ -24,7 +24,8 @@ pub enum Error {
     #[error("[Verifier] Error: {0}")]
     Verifier(#[from] VerifierError),
 
-    /// The interpreter failed to run the program.
+    /// The interpreter failed to run the program. The x86-64 JIT also returns
+    /// this variant for [`InterpreterError::CallDepthExceeded`].
     #[error("Error: {0}")]
     Interpreter(#[from] InterpreterError),
 
